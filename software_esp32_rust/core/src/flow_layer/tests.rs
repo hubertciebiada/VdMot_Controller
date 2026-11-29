@@ -259,7 +259,7 @@ fn error_texts_name_the_key_and_its_range() {
             FlowError::StrokeCounts,
             "strokeCounts 0..10000 (enabled or refSide open needs 1..)",
         ),
-        (FlowError::Lpm, "lpm a plain number from 0"),
+        (FlowError::Lpm, "lpm 0 or 0.5..2.5 in steps of 0.1"),
         (FlowError::LiftCounts, "liftCounts 0 or 60..1000"),
         (
             FlowError::FloorCounts,
@@ -1409,17 +1409,43 @@ fn a_flow_below_the_first_flow_of_the_curve_is_that_point_clipped_0_still_closes
 }
 
 #[test]
-fn flow_target_json_one_member_from_0_above_qmax_it_is_clipped() {
+fn flow_target_json_one_member_0_or_a_step_of_the_scale_above_qmax_it_is_clipped() {
     let c = curve();
     let ok = |s: &str| parse_flow_target_json(&c, s.as_bytes());
-    assert_eq!(ok(r#"{"lpm":1.25}"#).unwrap().ml, 1250);
-    assert_eq!(ok(" {\t\"lpm\" :\n2.6 } \r\n").unwrap().ml, 2600);
+    assert_eq!(ok(r#"{"lpm":1.3}"#).unwrap().ml, 1300);
+    assert_eq!(ok(" {\t\"lpm\" :\n2.5 } \r\n").unwrap().ml, 2500);
     assert_eq!(ok(r#"{"lpm":0}"#).unwrap().ml, 0);
-    let above = ok(r#"{"lpm":2.601}"#).unwrap();
-    assert_eq!((above.ml, above.clipped), (2600, true));
-    assert!(!ok(r#"{"lpm":2.6}"#).unwrap().clipped);
-    assert_eq!(ok(r#"{"lpm":70.5}"#).unwrap().ml, 2600); // past u16 in ml/min
+    assert_eq!(ok(r#"{"lpm":0.5}"#).unwrap().ml, 500);
+    assert_eq!(ok(r#"{"lpm":0.500}"#).unwrap().ml, 500);
+    // The qmax of the valve clips a flow of the scale.
+    let mut low = curve();
+    low.qmax_ml = 2000;
+    let above = parse_flow_target_json(&low, br#"{"lpm":2.1}"#).unwrap();
+    assert_eq!((above.ml, above.clipped), (2000, true));
+    assert!(
+        !parse_flow_target_json(&low, br#"{"lpm":2.0}"#)
+            .unwrap()
+            .clipped
+    );
+    // The flows a command may ask for: 0 and 0.5 to 2.5 l/min in steps of 0.1.
+    for ml in 0..=3000u32 {
+        let allowed = ml == 0 || ((500..=2500).contains(&ml) && ml % 100 == 0);
+        assert_eq!(flow_target_allowed(ml), allowed, "{ml}");
+    }
+    assert!(!flow_target_allowed(u32::MAX));
+    assert_eq!(
+        (FLOW_TARGET_MIN_ML, FLOW_TARGET_MAX_ML, FLOW_TARGET_STEP_ML),
+        (500, 2500, 100)
+    );
     for (body, err) in [
+        (r#"{"lpm":1.25}"#, FlowError::Lpm),
+        (r#"{"lpm":0.4}"#, FlowError::Lpm),
+        (r#"{"lpm":0.001}"#, FlowError::Lpm),
+        (r#"{"lpm":0.499}"#, FlowError::Lpm),
+        (r#"{"lpm":0.501}"#, FlowError::Lpm),
+        (r#"{"lpm":2.501}"#, FlowError::Lpm),
+        (r#"{"lpm":2.6}"#, FlowError::Lpm),
+        (r#"{"lpm":70.5}"#, FlowError::Lpm), // past u16 in ml/min
         ("", FlowError::Malformed),
         ("[]", FlowError::Malformed),
         ("{", FlowError::Malformed),

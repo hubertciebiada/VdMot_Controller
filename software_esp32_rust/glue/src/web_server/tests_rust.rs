@@ -1137,8 +1137,8 @@ fn a_flow_in_lpm_needs_a_running_layer_and_becomes_a_target() {
     rig.state().snapshot.flow[0].state = FlowState::Held;
     let cases = [
         (
-            r#"{"lpm":1.25}"#,
-            r#"{"valve":1,"lpm":1.248,"target":38,"clipped":false}"#,
+            r#"{"lpm":1.3}"#,
+            r#"{"valve":1,"lpm":1.300,"target":38,"clipped":false}"#,
         ),
         (
             r#"{"lpm":0}"#,
@@ -1149,11 +1149,7 @@ fn a_flow_in_lpm_needs_a_running_layer_and_becomes_a_target() {
             r#"{"valve":1,"lpm":2.300,"target":45,"clipped":false}"#,
         ),
         (
-            r#"{"lpm":2.6}"#,
-            r#"{"valve":1,"lpm":2.300,"target":45,"clipped":true}"#,
-        ),
-        (
-            r#"{"lpm":2.601}"#,
+            r#"{"lpm":2.5}"#,
             r#"{"valve":1,"lpm":2.300,"target":45,"clipped":true}"#,
         ),
     ];
@@ -1163,25 +1159,21 @@ fn a_flow_in_lpm_needs_a_running_layer_and_becomes_a_target() {
         assert_eq!(text(&r), answer, "{body}");
     }
     let s = rig.submitted();
-    assert_eq!(s.len(), 5);
+    assert_eq!(s.len(), 4);
     assert!(s.iter().all(|c| c.kind == StmCommandType::SetTarget
         && c.valve == 0
         && c.source == TargetSource::Web));
-    assert_eq!(
-        s.iter().map(|c| c.pos).collect::<Vec<_>>(),
-        [38, 0, 45, 45, 45]
-    );
+    assert_eq!(s.iter().map(|c| c.pos).collect::<Vec<_>>(), [38, 0, 45, 45]);
     assert_eq!(
         s.iter().map(|c| c.flow_ml).collect::<Vec<_>>(),
-        [Some(1250), Some(0), Some(2300), Some(2600), Some(2600)]
+        [Some(1300), Some(0), Some(2300), Some(2500)]
     );
     let refused = [
-        (r#"{"lpm":-1}"#, "out_of_range", "lpm a plain number from 0"),
-        (
-            r#"{"lpm":"1"}"#,
-            "out_of_range",
-            "lpm a plain number from 0",
-        ),
+        (r#"{"lpm":-1}"#, "out_of_range", LPM_RULE),
+        (r#"{"lpm":"1"}"#, "out_of_range", LPM_RULE),
+        (r#"{"lpm":1.25}"#, "out_of_range", LPM_RULE),
+        (r#"{"lpm":0.4}"#, "out_of_range", LPM_RULE),
+        (r#"{"lpm":2.6}"#, "out_of_range", LPM_RULE),
         ("{", "malformed", "malformed JSON"),
         (r#"{"x":1}"#, "invalid", "unknown key"),
         (r#"{"lpm":1,"x":2}"#, "malformed", "malformed JSON"),
@@ -1191,7 +1183,7 @@ fn a_flow_in_lpm_needs_a_running_layer_and_becomes_a_target() {
         assert_eq!(r.status, 400, "{body}");
         assert_eq!(text(&r), error_body(code, detail), "{body}");
     }
-    assert_eq!(rig.submitted().len(), 5);
+    assert_eq!(rig.submitted().len(), 4);
     // The refusals of a target in percent, and of a flash and a too-old STM.
     rig.config(|c| c.valves[0].active = false);
     let r = perform(&mut web, lpm(r#"{"lpm":1}"#));
@@ -1208,18 +1200,21 @@ fn a_flow_in_lpm_needs_a_running_layer_and_becomes_a_target() {
     rig.state().flash_active = false;
     rig.state().support = StmSupport::TooOld;
     assert_eq!(perform(&mut web, lpm(r#"{"lpm":1}"#)).status, 409);
-    assert_eq!(rig.submitted().len(), 5);
+    assert_eq!(rig.submitted().len(), 4);
 }
 
+/// The flows `POST /api/valves/{n}/flow/target` takes.
+const LPM_RULE: &str = "lpm 0 or 0.5..2.5 in steps of 0.1";
+
 #[test]
-fn a_flow_below_the_lowest_position_of_a_lift_is_clipped_to_it() {
+fn a_flow_below_the_first_flow_of_the_curve_is_clipped_to_it() {
     let rig = Rig::started();
     let st = rig.storage();
     assert!(!st.load_flow_configs());
     let mut web = rig.web(&st);
     let curve = concat!(
         r#"{"enabled":true,"qmax":2.6,"strokeCounts":2400,"refSide":"open","#,
-        r#""liftCounts":100,"floorCounts":700,"points":[[630,0],[760,0.3],[1070,2.3]]}"#
+        r#""liftCounts":100,"floorCounts":700,"points":[[630,0],[760,0.7],[1070,2.3]]}"#
     );
     assert_eq!(
         perform(&mut web, api_post("/api/valves/1/flow", curve)).status,
@@ -1231,15 +1226,15 @@ fn a_flow_below_the_lowest_position_of_a_lift_is_clipped_to_it() {
         ..FlowView::default()
     };
     let lpm = |b: &str| api_post("/api/valves/1/flow/target", b);
-    // 0.1 l/min lies at 673 pulses, below the floor + 60: the position is 760, 0.3 l/min.
+    // 0.5 l/min lies below the first flow of the curve: the position is that of 0.7 l/min.
     let cases = [
         (
-            r#"{"lpm":0.1}"#,
-            r#"{"valve":1,"lpm":0.300,"target":32,"clipped":true}"#,
+            r#"{"lpm":0.5}"#,
+            r#"{"valve":1,"lpm":0.700,"target":32,"clipped":true}"#,
         ),
         (
-            r#"{"lpm":0.3}"#,
-            r#"{"valve":1,"lpm":0.300,"target":32,"clipped":false}"#,
+            r#"{"lpm":0.7}"#,
+            r#"{"valve":1,"lpm":0.700,"target":32,"clipped":false}"#,
         ),
         (
             r#"{"lpm":0}"#,
@@ -1254,7 +1249,7 @@ fn a_flow_below_the_lowest_position_of_a_lift_is_clipped_to_it() {
     let s = rig.submitted();
     assert_eq!(
         s.iter().map(|c| (c.pos, c.flow_ml)).collect::<Vec<_>>(),
-        [(32, Some(100)), (32, Some(300)), (0, Some(0))]
+        [(32, Some(500)), (32, Some(700)), (0, Some(0))]
     );
 }
 

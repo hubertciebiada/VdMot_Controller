@@ -680,13 +680,15 @@ fn write_target_lpm(jw: &mut JsonWriter<'_>, f: &FlowView) {
     }
 }
 
-/// MQTT `valves/<V>/flow`: `{"state":"held","targetLpm":1.000}`, the state of the layer and the
-/// target. The flow itself is not the controller's to tell (Rust 2.2.16): the camera on the
-/// manifold reads and publishes it.
+/// MQTT `valves/<V>/flow`: `{"state":"held","targetLpm":1.000,"counts":949}`, the state of the
+/// layer, the target and the believed position in pulses (null while it is not known), which
+/// every move of the layer and every step of its regulator changes. The flow itself is not the
+/// controller's to tell (Rust 2.2.16): the camera on the manifold reads and publishes it.
 pub fn write_flow_state_json(jw: &mut JsonWriter<'_>, f: &FlowView) {
     jw.begin_object();
     jw.kv("state", flow_state_name(f.state));
     write_target_lpm(jw, f);
+    jw.kv("counts", f.known.then_some(f.counts));
     jw.end_object();
 }
 

@@ -1818,8 +1818,9 @@ class Handler(BaseHTTPRequestHandler):
             if set(doc) != {"lpm"}:
                 return self.error(400, "invalid", "unknown key")
             lpm = doc["lpm"]
-            if not d.number(lpm) or lpm < 0:
-                return self.error(400, "out_of_range", "lpm a plain number from 0")
+            ml = round(lpm * 1000) if d.number(lpm) else -1
+            if ml != 0 and not (500 <= ml <= 2500 and ml % 100 == 0 and abs(lpm * 1000 - ml) < 1e-6):
+                return self.error(400, "out_of_range", "lpm 0 or 0.5..2.5 in steps of 0.1")
             if not active:
                 return self.error(409, "inactive", "valve not active")
             if d.queue_full():

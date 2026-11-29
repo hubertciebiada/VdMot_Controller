@@ -1656,13 +1656,14 @@ fn flow_json_of_a_valve_and_the_flow_document() {
         assert!(j.contains(lpm), "{j}");
         assert_eq!(j.contains("over"), reading == Reading::Over);
     }
-    // MQTT valves/<V>/flow: the state and the target, one line; no flow (Rust 2.2.16).
+    // MQTT valves/<V>/flow: the state, the target and the believed position, one line; no flow
+    // (Rust 2.2.16).
     let mut jw = JsonWriter::new(&mut buf);
     write_flow_state_json(&mut jw, &held);
     assert!(jw.complete());
     assert_eq!(
         String::from_utf8_lossy(jw.as_bytes()),
-        r#"{"state":"held","targetLpm":1.250}"#
+        r#"{"state":"held","targetLpm":1.250,"counts":891}"#
     );
     let mut jw = JsonWriter::new(&mut buf);
     write_flow_state_json(
@@ -1675,7 +1676,7 @@ fn flow_json_of_a_valve_and_the_flow_document() {
     assert!(jw.complete());
     assert_eq!(
         String::from_utf8_lossy(jw.as_bytes()),
-        r#"{"state":"unknown","targetLpm":null}"#
+        r#"{"state":"unknown","targetLpm":null,"counts":null}"#
     );
     // The document of GET /api/valves/{n}/flow.
     let mut c = FlowConfig {

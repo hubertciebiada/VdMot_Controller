@@ -964,10 +964,11 @@ Topic tables, payloads, subscriptions, retained handling and broker settings:
 
 Entity tables and the user view: `docs/revamped/MQTT.md`. The table in
 `ha_discovery.cpp` is the source (`kEntityCount` 309). The Rust table
-(`core/src/ha_discovery.rs`) has 357 (369 up to Rust 2.2.15): 24 kinds per valve
-instead of 20, the two coast sensors after the calibration state and, on a valve
-with the flow layer, the flow target and the flow state as the last kinds. The
-flow sensor of Rust 2.2.8 to 2.2.15 is no entity any more: its config topic is in
+(`core/src/ha_discovery.rs`) has 369: 25 kinds per valve instead of 20, the two
+coast sensors after the calibration state and, on a valve with the flow layer,
+the flow target, the flow state and the believed position in pulses (Rust
+2.2.16) as the last kinds. The flow sensor of Rust 2.2.8 to 2.2.15 is no entity
+any more: its config topic is in
 the list of the device and not among the current entities, so the prune of the
 next run deletes it.
 
@@ -1016,7 +1017,7 @@ next run deletes it.
   `value_template` `{{ value | replace(',', '.') | float(None) }}` and
   `expire_after` max(3 x publishIntervalS, 60). Next calibration gets
   `value_template` `{{ value if value else 'None' }}` (its empty payload is
-  unknown in HA, not an invalid timestamp). The two flow entities read one
+  unknown in HA, not an invalid timestamp). The three flow entities read one
   JSON topic with `{{ value_json.<field> if value else None }}` (the empty
   message that clears it is unknown in HA as well). The valve entity gets
   `qos: 1` and, with protocol 3, `payload_stop: STOP`. The event entity lists

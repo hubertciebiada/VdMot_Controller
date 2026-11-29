@@ -69,10 +69,22 @@ stay equal.
 - `flow.lpm` of `GET /api/valves` and `GET /api/valves/{n}/flow` is the reading of the camera,
   null without one, and `"over":true` takes its place while the float stands past the scale. Up to
   2.2.15 it was the flow of the curve at the held position, which the controller does not measure.
-- MQTT `valves/<V>/flow` is `{"state":"held","targetLpm":1.000}`: `lpm` is gone. Home Assistant
-  loses the sensor `valves_flow_<R>`; the next discovery run deletes its config (357 entities, 369
-  before). The ESP publishes nothing on a camera topic and takes no message there for a command
-  ([MQTT.md](../revamped/MQTT.md) "Camera readings").
+- MQTT `valves/<V>/flow` is `{"state":"held","targetLpm":1.000,"counts":949}`: `lpm` is gone, and
+  `counts` is where the layer believes the valve stands, in pulses (null while it does not know).
+  Every move of the layer and every step of the regulator changes it. Home Assistant loses the
+  sensor `valves_flow_<R>`, whose config the next discovery run deletes, and gets
+  `valves_flowCounts_<R>` (diagnostic, pulses): its history is the log of the steps of the
+  regulator (369 entities as before). The ESP publishes nothing on a camera topic and takes no
+  message there for a command ([MQTT.md](../revamped/MQTT.md) "Camera readings").
+- A target in l/min is 0, which closes the valve, or 0.5 to 2.5 l/min in steps of 0.1. The camera
+  reads in steps of 0.05 l/min up to 2.7 l/min and takes less than 0.1 l/min for none, so a target
+  lies on a line of its scale with room above. `valves/<V>/flow/set` rejects any other number as
+  out of range, `POST /api/valves/{n}/flow/target` answers `400 out_of_range`
+  `lpm 0 or 0.5..2.5 in steps of 0.1`, and the Home Assistant number ends at 2.5. A target that
+  was stored before stays as it is until the next command. Up to 2.2.15 any flow from 0 was taken
+  to 1 ml/min and clipped at `qmax`.
+- The dashboard shows the reading of the camera with two decimals, as it comes; it was rounded to
+  one.
 - The dashboard shows the reading of the camera as the flow of a valve (`> scale` past the scale,
   `–` without a reading), and in an open row the held position on the curve with the reading. It
   no longer shows `refDelta`, the reference side and the warm-up close.
@@ -80,7 +92,7 @@ stay equal.
   their own magic, version and CRC; an older version ignores them, and a factory reset drops them.
   Neither is part of `/api/config`.
 - RAM: the camera topics are a boot block of 1152 B on the heap; a save takes one transient block
-  of 1162 B. The image grows by 12,496 B to 1,226,464 B, 2,336 B under its budget of 1,228,800 B.
+  of 1162 B. The image grows by 12,944 B to 1,226,912 B, 1,888 B under its budget of 1,228,800 B.
 - `tools/mock_api.py` has the two new routes, reads a rotameter per loop with the flow scenario and
   shows `lpm`, `over` and `refDelta` as the firmware does.
 

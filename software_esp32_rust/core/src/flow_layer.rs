@@ -254,7 +254,7 @@ pub fn flow_error_text(e: FlowError) -> &'static str {
         FlowError::RefSide => "refSide closed|open",
         FlowError::PreClose => "preClose true|false",
         FlowError::StrokeCounts => "strokeCounts 0..10000 (enabled or refSide open needs 1..)",
-        FlowError::Lpm => "lpm a plain number from 0",
+        FlowError::Lpm => "lpm 0 or 0.5..2.5 in steps of 0.1",
         FlowError::LiftCounts => "liftCounts 0 or 60..1000",
         FlowError::FloorCounts => "floorCounts 0..10000, below strokeCounts",
         FlowError::LiftRefSide => "liftCounts above 0 needs refSide open",
@@ -448,6 +448,19 @@ pub fn counts_flow(c: &FlowConfig, counts: u16) -> u32 {
         return 0;
     }
     curve_flow(c, raw_counts(c, counts))
+}
+
+/// The flows a command may ask for (Rust 2.2.16): 0, which closes the valve, and 0.5 to 2.5 l/min
+/// in steps of 0.1. The camera reads a rotameter in steps of 0.05 l/min up to 2.7 l/min and takes
+/// less than 0.1 l/min for none, so a target lies on a line of the scale, with room above it.
+pub const FLOW_TARGET_MIN_ML: u16 = 500;
+pub const FLOW_TARGET_MAX_ML: u16 = 2500;
+pub const FLOW_TARGET_STEP_ML: u16 = 100;
+
+/// `ml` ml/min is a flow a command may ask for.
+pub fn flow_target_allowed(ml: u32) -> bool {
+    let range = u32::from(FLOW_TARGET_MIN_ML)..=u32::from(FLOW_TARGET_MAX_ML);
+    ml == 0 || (range.contains(&ml) && ml.is_multiple_of(u32::from(FLOW_TARGET_STEP_ML)))
 }
 
 /// What a flow asked for in l/min becomes on a valve.
@@ -1151,8 +1164,10 @@ pub fn parse_flow_target_json(c: &FlowConfig, json: &[u8]) -> Result<FlowTarget,
         return Err(FlowError::Malformed);
     }
     u32::try_from(v)
+        .ok()
+        .filter(|&ml| flow_target_allowed(ml))
         .map(|ml| flow_target(c, ml))
-        .map_err(|_| FlowError::Lpm)
+        .ok_or(FlowError::Lpm)
 }
 
 // ---------------------------------------------------------------- state

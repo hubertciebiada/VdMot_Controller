@@ -17,7 +17,7 @@ use crate::common::{
 };
 use crate::config::{crc32, item_segment, mqtt_root_topic, Config, ItemKind, TOPIC_PREFIX_MAX};
 use crate::event_log::event_mqtt_name;
-use crate::flow_layer::FlowView;
+use crate::flow_layer::{FlowView, FLOW_TARGET_MAX_ML};
 use crate::json_writer::JsonWriter;
 use crate::mqtt_topics::{
     build_target_command_topic, build_topic, topic_segment_valid, Topic, TopicContext, SEGMENT_MAX,
@@ -281,7 +281,7 @@ pub struct DiscoveryMessage {
 // ---------------------------------------------------------------- layout
 
 const COMMON_COUNT: usize = 4;
-const VALVE_KINDS: usize = 24;
+const VALVE_KINDS: usize = 25;
 const VALVES_FIRST: usize = COMMON_COUNT;
 const TEMPS_FIRST: usize = VALVES_FIRST + VALVE_COUNT as usize * VALVE_KINDS;
 const VOLTS_FIRST: usize = TEMPS_FIRST + TEMP_SLOT_COUNT as usize;
@@ -289,7 +289,7 @@ const TAIL_FIRST: usize = VOLTS_FIRST + VOLT_SLOT_COUNT as usize;
 const TAIL_COUNT: usize = 23;
 /// entity count (DESIGN.md)
 const ENTITY_COUNT: u16 = (TAIL_FIRST + TAIL_COUNT) as u16;
-const _: () = assert!(ENTITY_COUNT == 357, "entity count (DESIGN.md)");
+const _: () = assert!(ENTITY_COUNT == 369, "entity count (DESIGN.md)");
 
 const DROP_GLOBAL: usize = 2;
 const DROP_KINDS: usize = 7;
@@ -337,6 +337,8 @@ enum Kind {
     FlowTarget,
     /// enum sensor: `state` of `valves/<V>/flow`
     FlowState,
+    /// sensor in pulses: `counts` of `valves/<V>/flow`, where the layer believes the valve stands
+    FlowCounts,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -441,6 +443,7 @@ const VALVE_DEFS: [ValveDef; VALVE_KINDS] = {
         vdef(C::Button, Kind::Button, Always, New, EspStm, b"calibrate", b"calibrate", Topic::CmdValveCalibrate, Some("mdi:tune-vertical")),
         vdef(C::Number, Kind::FlowTarget, Flow, New, EspStm, b"flowTarget", b"flow target", Topic::ValveFlowSet, Some("mdi:waves-arrow-right")),
         vdef(C::Sensor, Kind::FlowState, Flow, New, EspStm, b"flowState", b"flow state", Topic::ValveFlow, Some("mdi:state-machine")),
+        vdef(C::Sensor, Kind::FlowCounts, Flow, New, EspStm, b"flowCounts", b"flow position", Topic::ValveFlow, Some("mdi:counter")),
     ]
 };
 
@@ -664,6 +667,7 @@ const FLOW_COMMAND_TEMPLATE: &str = "{{ '%.3f' | format(value) }}";
 // `valves/<V>/flow`: the empty message that clears the topic is unknown, no template error.
 const FLOW_TARGET_TEMPLATE: &str = "{{ value_json.targetLpm if value else None }}";
 const FLOW_STATE_TEMPLATE: &str = "{{ value_json.state if value else None }}";
+const FLOW_COUNTS_TEMPLATE: &str = "{{ value_json.counts if value else None }}";
 
 // ---------------------------------------------------------------- helpers
 
@@ -936,7 +940,7 @@ fn valve_entity(
         e.value_template = Some(FLOW_TARGET_TEMPLATE);
         e.device_class = Some("volume_flow_rate");
         e.unit = cat(&[FLOW_UNIT])?;
-        e.number_max_ml = valve.flow_qmax_ml;
+        e.number_max_ml = valve.flow_qmax_ml.min(FLOW_TARGET_MAX_ML);
         e.qos1 = true;
         return Some(());
     }
@@ -993,6 +997,12 @@ fn valve_entity(
             e.value_template = Some(FLOW_STATE_TEMPLATE);
             e.device_class = Some("enum");
             e.options = &FLOW_STATE_OPTIONS;
+            e.category = Category::Diagnostic;
+        }
+        Kind::FlowCounts => {
+            e.value_template = Some(FLOW_COUNTS_TEMPLATE);
+            e.state_class = Some("measurement");
+            e.unit = cat(&[b"pulses"])?;
             e.category = Category::Diagnostic;
         }
         Kind::Button | Kind::FlowTarget => {}
@@ -1322,7 +1332,7 @@ fn config_topic_shape(ctx: &DiscoveryContext, t: &[u8]) -> bool {
 /// active valve 25 kinds (state, target, actual, temp1*, temp2*, calibration date and
 /// repetitions, diag x5*, early stops*, rejected commands*, last stop*, calibration state*,
 /// coast open*, coast close*, problem, failsafe, target delivery, calibrate button, flow
-/// target*, flow*, flow state*), temps*, volts*, then the device entities (ESP/STM online,
+/// target*, flow state*, flow position*), temps*, volts*, then the device entities (ESP/STM online,
 /// failsafe, lease*, safe mode*, link*, protocol*, version*, started*, resets*, overflows*, parse
 /// errors*, calibration running*, next calibration*, suppressed events*, rejected commands*,
 /// events*, buttons calibrate all, detect, stop*, reset STM, restart ESP, leave safe mode*).

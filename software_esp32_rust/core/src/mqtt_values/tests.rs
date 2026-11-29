@@ -182,6 +182,12 @@ fn valve_publish_key_moves_with_the_valve_and_with_what_the_flow_topic_shows() {
             target_ml: None,
             ..held
         },
+        // the believed position: every move of the layer shows
+        FlowView { counts: 1, ..held },
+        FlowView {
+            known: false,
+            ..held
+        },
     ];
     for (i, f) in changes.iter().enumerate() {
         assert_ne!(valve_publish_key(&v, f), key, "{i}");
@@ -198,15 +204,23 @@ fn valve_publish_key_moves_with_the_valve_and_with_what_the_flow_topic_shows() {
     assert_ne!(valve_publish_key(&v, &none), valve_publish_key(&v, &zero));
     // What the topic does not show moves nothing.
     let same = FlowView {
-        known: false,
         reading: Some(crate::flow_reg::Reading::Flow(1001)),
-        counts: 7,
         target_counts: 8,
         pct: 9,
         last_ms: 10,
         ..held
     };
     assert_eq!(valve_publish_key(&v, &same), key);
+    // Nor do the pulses of a position that is not known.
+    let lost = FlowView {
+        known: false,
+        ..held
+    };
+    let lost_elsewhere = FlowView { counts: 7, ..lost };
+    assert_eq!(
+        valve_publish_key(&v, &lost_elsewhere),
+        valve_publish_key(&v, &lost)
+    );
     // A compat field of the valve counts as before.
     let mut moved = full_valve();
     moved.position = moved.position.wrapping_add(1);

@@ -490,9 +490,20 @@ fn decide_inbound_a_flow_clears_the_retained_message_and_leaves_the_rest_to_the_
         )
     );
     assert!(d.clear_retained);
-    // Above any qmax: the session clips it.
-    let d = inb.decide(topic, "65.536");
-    assert_eq!((d.action, d.flow_ml), (InboundAction::SetFlow, u16::MAX));
+    // No flow a command may ask for: out of range.
+    for payload in ["65.536", "2.6", "0.4", "1.25"] {
+        let d = inb.decide(topic, payload);
+        assert_eq!(
+            (d.action, d.reason, d.detail),
+            (
+                InboundAction::Reject,
+                RejectReason::Payload,
+                TargetPayload::OutOfRange as i32
+            ),
+            "{payload}"
+        );
+        assert!(d.clear_retained);
+    }
     let d = inb.decide("VdMot/valves/99/flow/set", "1");
     assert_eq!(
         (d.action, d.reason),

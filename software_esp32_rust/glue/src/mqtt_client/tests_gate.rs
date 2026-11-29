@@ -129,7 +129,8 @@ fn gate_the_layer_of_a_valve_is_an_input_its_state_is_not() {
     rig.publish_snap();
     rig.run(&mut c, 1000);
     assert_eq!(runs(&rig), 2);
-    assert!(rig.last(NUMBER).contains("\"max\":2.700"));
+    // (the most a command may ask for, below the qmax of the valve)
+    assert!(rig.last(NUMBER).contains("\"max\":2.500"));
     // The layer at work: nothing.
     rig.snap(|s| s.flow[0].state = FlowState::Held);
     rig.publish_snap();

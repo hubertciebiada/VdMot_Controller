@@ -878,11 +878,12 @@ fn the_mqtt_task_end_to_end() {
 /// `valves/1/flow` with **separate**, on, as every data topic of a valve.
 const FLOW: &[u8] = b"VdMot/valves/1/flow/value";
 const FLOW_SET: &[u8] = b"VdMot/valves/1/flow/set";
-const FLOW_HELD: &[u8] = br#"{"state":"held","targetLpm":1.000}"#;
+const FLOW_HELD: &[u8] = br#"{"state":"held","targetLpm":1.000,"counts":946}"#;
 const NUMBER_CONFIG: &[u8] = b"homeassistant/number/VdMot/valves_flowTarget_1/config";
 /// The flow sensor of Rust 2.2.8 to 2.2.15: the flow is the camera's to publish (Rust 2.2.16).
 const FLOW_CONFIG: &[u8] = b"homeassistant/sensor/VdMot/valves_flow_1/config";
 const STATE_CONFIG: &[u8] = b"homeassistant/sensor/VdMot/valves_flowState_1/config";
+const COUNTS_CONFIG: &[u8] = b"homeassistant/sensor/VdMot/valves_flowCounts_1/config";
 
 /// The retained messages a new client gets under `filter`.
 fn retained_under(port: u16, filter: &[u8]) -> Vec<Msg> {
@@ -921,6 +922,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
         qmax_ml: 2700,
         state: FlowState::Held,
         known: true,
+        counts: 946,
         target_ml: Some(1000),
         ..FlowView::default()
     };
@@ -940,7 +942,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
     task.start(NoWatchdog);
     let mut seen = Vec::new();
 
-    // The topic goes out with the valve and stays at the broker; the two entities read it.
+    // The topic goes out with the valve and stays at the broker; the three entities read it.
     assert!(run_task(
         &mut task,
         &mut watcher,
@@ -961,18 +963,24 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
     let state = payload_of(&seen, STATE_CONFIG);
     assert!(state.contains(state_topic), "{state}");
     assert!(state.contains("value_json.state"), "{state}");
+    let counts = payload_of(&seen, COUNTS_CONFIG);
+    assert!(counts.contains(state_topic), "{counts}");
+    assert!(
+        counts.contains("value_json.counts") && counts.contains("pulses"),
+        "{counts}"
+    );
 
     // A retained flow/set: submitted as a target in l/min, its retained message cleared. The
     // watcher sees the clear: the broker has it before a new client asks for what it holds.
     seen.clear();
-    publish_qos1_with(broker.port, FLOW_SET, b"1,25", 21, true);
+    publish_qos1_with(broker.port, FLOW_SET, b"1,3", 21, true);
     assert!(run_task(&mut task, &mut watcher, &mut seen, 3000, &|m| {
         !host.submitted().is_empty() && saw(m, FLOW_SET, b"")
     }));
     let cmd = &host.submitted()[0];
     assert_eq!(
         (cmd.kind, cmd.valve, cmd.flow_ml, cmd.source),
-        (StmCommandType::SetTarget, 0, Some(1250), TargetSource::Mqtt)
+        (StmCommandType::SetTarget, 0, Some(1300), TargetSource::Mqtt)
     );
     assert!(retained_under(broker.port, FLOW_SET).is_empty());
 
@@ -986,7 +994,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
     assert!(retained_under(broker.port, FLOW_SET).is_empty());
 
     // The new target of the snapshot goes out on change.
-    let moving = br#"{"state":"positioning","targetLpm":1.250}"#;
+    let moving = br#"{"state":"positioning","targetLpm":1.250,"counts":null}"#;
     host.set_flow(FlowView {
         state: FlowState::Positioning,
         known: false,
@@ -1027,7 +1035,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
         &|m| saw(m, FLOW, b"") && host.discovery_runs() > runs
     ));
     assert!(retained_under(broker.port, FLOW).is_empty());
-    for config in [NUMBER_CONFIG, STATE_CONFIG] {
+    for config in [NUMBER_CONFIG, STATE_CONFIG, COUNTS_CONFIG] {
         assert!(saw(&seen, config, b""), "{config:?} not deleted");
         assert!(retained_under(broker.port, config).is_empty());
     }

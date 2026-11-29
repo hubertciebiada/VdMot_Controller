@@ -760,7 +760,7 @@ function updateRow(c, v) {
   if (chip) { setChip(c.flowSt, chip[0], chip[1]); setTip(c.flowSt, chip[2]); }
   // the big number is the reading of the camera, with or without the layer
   const read = camRead(f);
-  setText(c.lpm, read === "over" ? "> scale" : fmt(read, 1, "l/min"));
+  setText(c.lpm, read === "over" ? "> scale" : fmt(read, 2, "l/min"));
   setTip(c.lpm, read === "over" ? CAM_TIP.over : isNum(read) ? CAM_TIP.num : CAM_TIP.none);
   // the layer reports 0 % while it holds no position
   const at = c.flow && !isNum(f.counts) ? null : pos;

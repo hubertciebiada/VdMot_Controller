@@ -117,7 +117,7 @@ parse them must be checked.
 | Topic | QoS | Payload | Action |
 |---|---|---|---|
 | separate on: `<main>valves/<V>/target/set` (`.../target/set/set` also accepted for ioBroker); separate off: `<main>valves/<V>/target` or `.../target/set` | 1 | `0`..`100`, optionally with a fraction (`.` or `,`, e.g. `43.7`, `43,7`), rounded half up; `OPEN` = 100, `CLOSE` = 0; `STOP` (STM 2.1: stops the valve where it is) | target of the valve |
-| `<main>valves/<V>/flow/set` (with and without separate) | 1 | the flow in l/min: digits, optionally `.` or `,` and 1..3 digits, e.g. `2.5`, `2,5`, `0.125`; blanks around allowed, no sign or exponent, at most 16 bytes | target in l/min of a valve with a running flow layer, above `qmax` clipped to it, `0` closes (Rust 2.2.10) |
+| `<main>valves/<V>/flow/set` (with and without separate) | 1 | the flow in l/min: digits, optionally `.` or `,` and 1..3 digits, e.g. `2.5`, `2,5`, `1.300`; blanks around allowed, no sign or exponent, at most 16 bytes; Rust 2.2.16: `0` or 0.5 to 2.5 in steps of 0.1, any other number is rejected | target in l/min of a valve with a running flow layer, above `qmax` clipped to it, `0` closes (Rust 2.2.10) |
 | `<main>cmd/valves/<V>/calibrate` | 0 | `PRESS` | calibrate the valve |
 | `<main>cmd/calibrate` | 0 | `PRESS` | calibrate all valves |
 | `<main>cmd/detect` | 0 | `PRESS` | valve detection |
@@ -173,7 +173,7 @@ None of these topics is a command topic, so that moves no valve.
 | `<main>valves/<V>/sync` | target delivery: `unknown`, `synced`, `pending`, `await_ack`, `await_verify`, `failed` | yes | setting | active valve |
 | `<main>valves/<V>/failsafe` | `off`, `lease` (regulator silent), `blocked` (blocked valve at its failsafe position) | yes | setting | active valve |
 | `<main>valves/<V>/problem` | `1` when the valve is blocked, failed, without contact, stale, its target is not confirmed, a temperature failed or its flow layer failed to position it, else `0` | yes | setting | active valve |
-| `<main>valves/<V>/flow` | `{"state":"held","targetLpm":1.000}` (with `lpm` up to Rust 2.2.15), see "Feedback for regulators"; empty when the valve has no layer | yes | setting, the empty message always | active valve with the flow layer, with the valve data |
+| `<main>valves/<V>/flow` | `{"state":"held","targetLpm":1.000,"counts":949}` (with `lpm` and without `counts` up to Rust 2.2.15), see "Feedback for regulators"; empty when the valve has no layer | yes | setting, the empty message always | active valve with the flow layer, with the valve data |
 | `<main>diag/valves/<V>/lastMove` | `{"dir":"open","req":408,"cnt":395,"stop":"endstop","peak":299,"ms":15784}` | no | setting | v2, after each move |
 | `<main>diag/valves/<V>/earlyStops` | count since STM start (early stops the next move did not recover) | no | setting | v2, on change |
 | `<main>diag/valves/<V>/cmdRejected` | count since STM start | no | setting | v2, on change |
@@ -236,7 +236,10 @@ Since Rust 2.2.10 such a valve also takes its target in l/min on
 `valves/<V>/flow/set`. The layer positions on the curve for that flow, and
 `target`, `requested` and `actual` show the position in % of the stroke, so two
 flows in one whole percent look the same there. A target on `target/set` ends the
-flow. Above `qmax` the flow is clipped to `qmax`, and between the top of the curve
+flow. Rust 2.2.16 takes only the flows the camera can tell apart with room
+above them: 0, which closes the valve, and 0.5 to 2.5 l/min in steps of 0.1. Any
+other number is a payload reject (out of range), and the target stays as it
+was. Above `qmax` the flow is clipped to `qmax`, and between the top of the curve
 and `qmax` the valve goes to the top of the curve. The ESP clears a retained
 message on the topic, as on `target/set`. Without the layer running on the valve
 the command is rejected `unsupported`, a payload that is no number is a payload
@@ -244,23 +247,30 @@ reject. Without **separate** the first message on `target` after a connect is
 taken for the retained copy of a valve with a target in l/min: it is ignored,
 whatever its %, and the flow stays. `target/set` works as ever.
 
-`valves/<V>/flow` reports the layer in one line of JSON, the values of `flow.state`
-and `flow.targetLpm` in `GET /api/valves`:
+`valves/<V>/flow` reports the layer in one line of JSON, the values of
+`flow.state`, `flow.targetLpm` and `flow.counts` in `GET /api/valves`:
 
 ```json
-{"state":"held","targetLpm":1.000}
+{"state":"held","targetLpm":1.000,"counts":949}
 ```
 
 - `state`: `unsupported`, `unknown`, `positioning`, `held`, `failed`;
-- `targetLpm`: the target in l/min, `null` for a target in %.
+- `targetLpm`: the target in l/min, `null` for a target in %;
+- `counts` (Rust 2.2.16): where the layer believes the valve stands, in pulses
+  above the closed end stop, `null` while it does not know. Every move of the
+  layer changes it, a step of the regulator too, so the history of the topic is
+  the log of what the regulator did. Two readings change it without a move: one
+  past the scale raises it to the top of the curve, and no flow while water runs
+  through the manifold lowers it to the seat. The pulses of each move are in
+  `diag/valves/<V>/lastMove`.
 
 Up to Rust 2.2.15 the message also had `lpm`, the flow of the curve at the held
 position. The controller does not measure a flow, so the member is gone (Rust
 2.2.16): the flow of a loop is what the camera on the manifold publishes on its
 own topic (below).
 
-It goes out with the valve data: on every full publish, and when one of the two
-changes at most every `minDelayS`. With **separate** the topic is
+It goes out with the valve data: on every full publish, and when one of the
+three changes at most every `minDelayS`. With **separate** the topic is
 `valves/<V>/flow/value`. A positioning that failed shows as `problem` = 1 and
 event 417.
 
@@ -409,13 +419,16 @@ Per valve:
 | sensor (diagnostic, measurement) | `diag_coastOpen_<R>`, `diag_coastClose_<R>` (no unit, motor pulses) | ESP + STM | newDiag |
 | number | `valves_flowTarget_<R>` (flow target, L/min) | ESP + STM | flow layer enabled on the valve |
 | sensor (diagnostic, enum) | `valves_flowState_<R>` (state of the layer) | ESP + STM | flow layer enabled on the valve |
+| sensor (diagnostic, measurement) | `valves_flowCounts_<R>` (believed position, pulses; Rust 2.2.16) | ESP + STM | flow layer enabled on the valve |
 
 `valves_flowTarget_<R>` writes `valves/<V>/flow/set` with QoS 1: `min` 0, `max` the
-`qmax` of the valve, `step` 0.1, `device_class: volume_flow_rate`, `mode: box`,
+`qmax` of the valve and at most 2.5 (Rust 2.2.16), `step` 0.1, `device_class: volume_flow_rate`, `mode: box`,
 `command_template: {{ '%.3f' | format(value) }}`. It reads `targetLpm` from
 `valves/<V>/flow`, so it also shows a target set elsewhere, and unknown for a target
-in %. `valves_flowState_<R>` (`state`, `device_class: enum`) reads the same topic.
-Both use `value_template: {{ value_json.<field> if value else None }}`: `null` and the
+in %. `valves_flowState_<R>` (`state`, `device_class: enum`) and
+`valves_flowCounts_<R>` (`counts`, `unit_of_measurement: pulses`) read the same
+topic. All three use `value_template: {{ value_json.<field> if value else None }}`:
+`null` and the
 empty message of a layer switched off are unknown in Home Assistant, not a template
 error. `valves_target_<R>` stays the % of the stroke, and a value there ends the
 target in l/min. The sensor `valves_flow_<R>` of Rust 2.2.8 to 2.2.15 (the flow of

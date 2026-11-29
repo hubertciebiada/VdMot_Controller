@@ -1215,23 +1215,45 @@ fn parse_inbound_topic_fuzz_fixed_seed() {
 #[test]
 fn parse_flow_payload_cases() {
     use TargetPayload::*;
-    let oks: [(&[u8], u16); 15] = [
+    let oks: [(&[u8], u16); 14] = [
         (b"0", 0),
+        (b"0.0", 0),
+        (b"0,000", 0),
         (b"2", 2000),
         (b"2.5", 2500),
         (b"2,5", 2500),
         (b"2.50", 2500),
         (b"2.500", 2500),
-        (b"2,125", 2125),
-        (b"0.001", 1),
-        (b"00.25", 250),
+        (b"0.5", 500),
+        (b"00.5", 500),
+        (b"1,3", 1300),
         (b" 1.5\r\n", 1500),
         (b"\t1.5 ", 1500),
-        (b"65.535", 65535),
-        (b"65.536", 65535), // the qmax of the valve is the limit
-        (b"999999999999.999", 65535),
-        (b"0000000000000.25", 250),
+        (b"0000000000000.50", 500),
     ];
+    // A number that is no flow a command may ask for (0, 0.5 to 2.5 l/min in steps of 0.1).
+    let off: [&[u8]; 12] = [
+        b"2,125",
+        b"0.001",
+        b"00.25",
+        b"0.4",
+        b"0.499",
+        b"0.55",
+        b"2.501",
+        b"2.6",
+        b"3",
+        b"65.535",
+        b"65.536",
+        b"999999999999.999",
+    ];
+    for p in off {
+        assert_eq!(
+            parse_flow_payload(p),
+            Err(OutOfRange),
+            "{}",
+            p.escape_ascii()
+        );
+    }
     for (p, want) in oks {
         assert_eq!(parse_flow_payload(p), Ok(want), "{}", p.escape_ascii());
     }

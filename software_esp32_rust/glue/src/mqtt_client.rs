@@ -148,8 +148,8 @@ const MESSAGE_BUF: usize = MESSAGE_MAX + 1;
 /// {"valve":12,"count":32,"samples":[[4294967295,65535],...]} is 643 bytes.
 const PROFILE_JSON_MAX: usize = 643;
 /// write_flow_state_json() with the longest state and target:
-/// {"state":"positioning","targetLpm":65.535} is 42 bytes.
-const FLOW_JSON_MAX: usize = 42;
+/// {"state":"positioning","targetLpm":65.535,"counts":10000} is 57 bytes.
+const FLOW_JSON_MAX: usize = 57;
 /// The read buffer of the list file (C++ `storage::kFileBufferSize`, its stdio buffer).
 const LIST_BUFFER: usize = 512;
 /// HA discovery layout of 2.1 (storage `haLayout`).

@@ -1503,19 +1503,19 @@ fn inbound_a_flow_is_a_target_in_l_min_and_the_message_is_cleared() {
     rig.publish_snap();
     rig.settle(&mut c, 2);
     let seq = rig.shared.regulator_state().command_seq;
-    rig.deliver(FLOW_SET, "1,25");
+    rig.deliver(FLOW_SET, "1,3");
     rig.run(&mut c, 2);
     let sub = rig.submitted();
     assert_eq!(sub.len(), 1);
     assert_eq!(sub[0].kind, StmCommandType::SetTarget);
-    assert_eq!((sub[0].valve, sub[0].flow_ml), (0, Some(1250)));
+    assert_eq!((sub[0].valve, sub[0].flow_ml), (0, Some(1300)));
     assert_eq!(sub[0].source, TargetSource::Mqtt);
     assert_eq!(rig.payloads(FLOW_SET), vec![""]);
     assert_eq!(rig.shared.regulator_state().command_seq, seq + 1);
-    // Above qmax it is taken: the session clips it.
-    rig.deliver(FLOW_SET, "2.501");
+    // The most a command may ask for is taken: the session clips it at the qmax of the valve.
+    rig.deliver(FLOW_SET, "2.5");
     rig.run(&mut c, 2);
-    assert_eq!(rig.submitted()[1].flow_ml, Some(2501));
+    assert_eq!(rig.submitted()[1].flow_ml, Some(2500));
     assert_eq!(rig.shared.status().commands_rejected, 0);
     // A percentage is no flow.
     rig.deliver("VdMot/valves/1/target/set", "40");
@@ -1676,12 +1676,12 @@ fn inbound_a_flow_the_queue_refuses_is_submitted_again() {
     rig.publish_snap();
     rig.settle(&mut c, 2);
     rig.host.state().submit_result = false;
-    rig.deliver(FLOW_SET, "1,25");
+    rig.deliver(FLOW_SET, "1,3");
     rig.run(&mut c, 2);
     assert!(rig.submitted().is_empty());
     rig.host.state().submit_result = true;
     rig.run(&mut c, 2);
-    assert_eq!(rig.submitted()[0].flow_ml, Some(1250));
+    assert_eq!(rig.submitted()[0].flow_ml, Some(1300));
 }
 
 #[test]
@@ -1693,7 +1693,7 @@ fn inbound_the_latch_keeps_the_newest_target_whether_a_flow_or_a_percentage() {
     rig.publish_snap();
     rig.settle(&mut c, 2);
     rig.host.state().submit_result = false;
-    rig.deliver(FLOW_SET, "1,25");
+    rig.deliver(FLOW_SET, "1,3");
     rig.run(&mut c, 2);
     rig.deliver("VdMot/valves/1/target/set", "40");
     rig.run(&mut c, 2);
@@ -1768,15 +1768,16 @@ fn inbound_a_flow_on_an_inactive_or_unknown_valve_is_rejected_and_cleared() {
 }
 
 const FLOW_TOPIC: &str = "VdMot/valves/1/flow/value";
-const FLOW_HELD: &str = r#"{"state":"held","targetLpm":1.000}"#;
+const FLOW_HELD: &str = r#"{"state":"held","targetLpm":1.000,"counts":946}"#;
 
-/// Valve 1 known with the layer on: the target is 1 l/min.
+/// Valve 1 known with the layer on: the target is 1 l/min, the valve stands at 946 pulses.
 fn flow_rig(rig: &Rig) {
     rig.use_mqtt(MqttMode::Mqtt);
     rig.snap(|s| {
         s.valves[0].known = true;
         s.flow[0] = FlowView {
             target_ml: Some(1000),
+            counts: 946,
             ..held_flow()
         };
     });
@@ -1814,7 +1815,7 @@ fn the_flow_goes_out_with_the_valve_retained_as_the_setting_says() {
 }
 
 #[test]
-fn the_flow_shows_null_while_the_target_is_not_one_in_l_min() {
+fn the_flow_shows_null_for_a_target_that_is_not_one_in_l_min_and_a_position_not_known() {
     let rig = Rig::new();
     let mut c = rig.client();
     flow_rig(&rig);
@@ -1829,7 +1830,7 @@ fn the_flow_shows_null_while_the_target_is_not_one_in_l_min() {
     rig.settle(&mut c, 50);
     assert_eq!(
         rig.last(FLOW_TOPIC),
-        r#"{"state":"unknown","targetLpm":null}"#
+        r#"{"state":"unknown","targetLpm":null,"counts":null}"#
     );
 }
 
@@ -1842,12 +1843,16 @@ fn the_longest_flow_fits_its_json_buffer() {
         s.flow[0] = FlowView {
             state: FlowState::Positioning,
             target_ml: Some(u16::MAX),
+            counts: 10000,
             ..s.flow[0]
         };
     });
     rig.settle(&mut c, 50);
     let json = rig.last(FLOW_TOPIC);
-    assert_eq!(json, r#"{"state":"positioning","targetLpm":65.535}"#);
+    assert_eq!(
+        json,
+        r#"{"state":"positioning","targetLpm":65.535,"counts":10000}"#
+    );
     assert_eq!(json.len(), FLOW_JSON_MAX);
 }
 
@@ -1874,7 +1879,19 @@ fn on_change_the_flow_goes_out_with_the_min_delay_of_the_valve() {
     assert_eq!(rig.count(FLOW_TOPIC), 2);
     assert_eq!(
         rig.last(FLOW_TOPIC),
-        r#"{"state":"positioning","targetLpm":1.250}"#
+        r#"{"state":"positioning","targetLpm":1.250,"counts":946}"#
+    );
+    // A step of the regulator: the position alone.
+    rig.snap(|s| {
+        s.flow[0].state = FlowState::Held;
+        s.flow[0].counts = 866;
+    });
+    rig.publish_snap();
+    rig.run(&mut c, 1000);
+    assert_eq!(rig.count(FLOW_TOPIC), 3);
+    assert_eq!(
+        rig.last(FLOW_TOPIC),
+        r#"{"state":"held","targetLpm":1.250,"counts":866}"#
     );
 }
 
@@ -2382,7 +2399,7 @@ fn the_contract_constants() {
         (INBOUND_SLOTS, INBOUND_PAYLOAD_MAX, PROFILE_JSON_MAX),
         (4, 33, 643)
     );
-    assert_eq!(FLOW_JSON_MAX, 42);
+    assert_eq!(FLOW_JSON_MAX, 57);
     assert_eq!(
         (
             FULL_SLOTS_PER_PASS,

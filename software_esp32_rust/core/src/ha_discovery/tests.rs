@@ -95,7 +95,7 @@ pub(super) struct Msg {
     pub(super) json: Vec<u8>,
 }
 
-/// Every message of a fresh iterator (at most the 357 entities).
+/// Every message of a fresh iterator (at most the 369 entities).
 pub(super) fn all(c: &DiscoveryContext) -> Vec<Msg> {
     let mut it = DiscoveryIterator::new();
     let mut out = Vec::new();
@@ -109,7 +109,7 @@ pub(super) fn all(c: &DiscoveryContext) -> Vec<Msg> {
             topic: m.topic.to_vec(),
             json: jw.as_bytes().to_vec(),
         });
-        assert!(out.len() <= 357, "the iterator makes progress");
+        assert!(out.len() <= 369, "the iterator makes progress");
     }
     assert!(jw.ok()); // ended because the list is exhausted
     out
@@ -121,7 +121,7 @@ pub(super) fn topics(c: &DiscoveryContext) -> Vec<Vec<u8>> {
     let mut m = DiscoveryMessage::default();
     while it.next_topic(c, &mut m) {
         out.push(m.topic.to_vec());
-        assert!(out.len() <= 357, "the iterator makes progress");
+        assert!(out.len() <= 369, "the iterator makes progress");
     }
     assert!(m.topic.is_empty());
     out
@@ -995,7 +995,7 @@ fn discovery_v20_topic_the_2_0_0_form_of_changed_ids_e20_3() {
         if it.v20_topic(&c, &mut old) {
             olds.insert(m.topic.to_vec(), old.topic.to_vec());
         }
-        assert!(olds.len() <= 357);
+        assert!(olds.len() <= 369);
     }
     let old_of = |t: &str| olds.get(t.as_bytes()).cloned().unwrap_or_default();
     assert_text(
@@ -1019,7 +1019,7 @@ fn discovery_v20_topic_the_2_0_0_form_of_changed_ids_e20_3() {
         produced += 1;
         assert!(!same.v20_topic(&c, &mut old));
         assert!(old.topic.is_empty());
-        assert!(produced <= 357);
+        assert!(produced <= 369);
     }
     assert!(produced > 20);
     // Another prefix: the legacy prefix differs.
@@ -1171,11 +1171,11 @@ fn discovery_skips_an_entity_that_cannot_be_built_and_continues() {
     let mut rest = 0;
     while it.next(&c, &mut m, &mut jw) {
         rest += 1;
-        assert!(rest <= 357);
+        assert!(rest <= 369);
     }
     assert_eq!(rest, 8 + 7);
     assert!(jw.ok());
-    assert_eq!(it.position(), 357);
+    assert_eq!(it.position(), 369);
     assert!(!it.next(&c, &mut m, &mut jw));
     // next_topic passes unbuildable entities over.
     assert_eq!(topics(&c).len(), 3 + 9 + 7);
@@ -1243,7 +1243,7 @@ fn discovery_with_every_entity_enabled_fits_the_mqtt_buffer_w15_2() {
         );
     }
     let v = all(&c);
-    assert_eq!(v.len(), 357);
+    assert_eq!(v.len(), 369);
     let mut longest = 0;
     for m in &v {
         longest = longest.max(m.json.len());
@@ -2576,7 +2576,7 @@ fn v20_topic_nothing_for_an_unsafe_station_or_a_skipped_last_entity() {
     let mut bad = DiscoveryIterator::new();
     let mut m = DiscoveryMessage::default();
     assert!(!bad.next_topic(&c, &mut m));
-    assert_eq!(bad.position(), 357);
+    assert_eq!(bad.position(), 369);
     assert!(!bad.v20_topic(&c, &mut m));
     small(&mut c);
     set(&mut c.station, b"Dom 1");
@@ -2584,9 +2584,9 @@ fn v20_topic_nothing_for_an_unsafe_station_or_a_skipped_last_entity() {
     let mut n = 0;
     while it.next_topic(&c, &mut m) {
         n += 1;
-        assert!(n <= 357);
+        assert!(n <= 369);
     }
-    assert_eq!(it.position(), 357); // the last entity (leave safe mode) needs STM v3
+    assert_eq!(it.position(), 369); // the last entity (leave safe mode) needs STM v3
     assert!(!it.v20_topic(&c, &mut m));
 }
 
@@ -2676,7 +2676,7 @@ fn discovery_input_key_crc32_over_the_snapshot_parts_in_their_order() {
 
 /// The longest config of a flow target: every field of the case of
 /// `discovery_with_every_entity_enabled_fits_the_mqtt_buffer_w15_2`.
-const NUMBER_CONFIG_MAX: usize = 875;
+const NUMBER_CONFIG_MAX: usize = 874;
 
 #[test]
 fn discovery_the_flow_target_is_a_number_of_a_valve_with_the_layer() {
@@ -2702,7 +2702,7 @@ fn discovery_the_flow_target_is_a_number_of_a_valve_with_the_layer() {
              \"value_template\":\"{{{{ value_json.targetLpm if value else None }}}}\",\
              \"icon\":\"mdi:waves-arrow-right\",\"device_class\":\"volume_flow_rate\",\
              \"unit_of_measurement\":\"L/min\",\
-             \"min\":0,\"max\":2.700,\"step\":0.1,\"mode\":\"box\",\"qos\":1,\
+             \"min\":0,\"max\":2.500,\"step\":0.1,\"mode\":\"box\",\"qos\":1,\
              {ESP_STM}{DEVICE}"
         ),
     );
@@ -2792,6 +2792,39 @@ fn discovery_the_flow_state_is_a_sensor_of_a_valve_with_the_layer() {
     c.valves[1].flow_qmax_ml = 2700;
     c.valves[1].active = false;
     assert!(find(&all(&c), state).is_none());
+}
+
+#[test]
+fn discovery_the_believed_position_is_a_sensor_of_a_valve_with_the_layer() {
+    let mut c = small_ctx();
+    valve(&mut c, 0, "Loop", false, false, b"Loop");
+    valve(&mut c, 1, "Loop/2", false, false, b"");
+    c.valves[1].flow_qmax_ml = 2700;
+    let counts = "homeassistant/sensor/VdMot/valves_flowCounts_Loop_2/config";
+    let v = all(&c);
+    assert!(find(
+        &v,
+        "homeassistant/sensor/VdMot/valves_flowCounts_Loop/config"
+    )
+    .is_none());
+    assert_text(
+        &json(&v, counts),
+        format!(
+            "{{\"name\":\"Valve 2 flow position\",\
+             \"unique_id\":\"VdMot.valves.Loop/2.flowCounts\",\
+             \"state_topic\":\"VdMot/valves/Loop/2/flow/value\",\
+             \"value_template\":\"{{{{ value_json.counts if value else None }}}}\",\
+             \"icon\":\"mdi:counter\",\"state_class\":\"measurement\",\
+             \"unit_of_measurement\":\"pulses\",\
+             \"entity_category\":\"diagnostic\",{ESP_STM}{DEVICE}"
+        ),
+    );
+    assert!(topics(&c).contains(&counts.as_bytes().to_vec()));
+    assert_eq!(cls(&c, counts.as_bytes()), TopicClass::Current);
+    // The layer goes off: the config is stale, the run deletes it.
+    c.valves[1].flow_qmax_ml = 0;
+    assert!(find(&all(&c), counts).is_none());
+    assert_eq!(cls(&c, counts.as_bytes()), TopicClass::Stale);
 }
 
 #[test]
