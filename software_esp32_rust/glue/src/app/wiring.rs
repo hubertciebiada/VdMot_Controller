@@ -19,6 +19,7 @@ use vdm_esp_core::config::{CalibScheduleConfig, Config};
 use vdm_esp_core::event_log::{Event, EventCode, EventFilter};
 use vdm_esp_core::failsafe::RegulatorInput;
 use vdm_esp_core::flow_layer::FlowConfig;
+use vdm_esp_core::flow_reg::{CameraTopics, Reading, RegParams};
 use vdm_esp_core::json_api::{HealthSnapshot, MqttState};
 use vdm_esp_core::lease_client::LeaseClientSnapshot;
 use vdm_esp_core::legacy_import::ImportReport;
@@ -311,6 +312,12 @@ impl<P: Platform> MqttHost for Wire<'_, P> {
     fn with_config(&self, f: &mut dyn FnMut(&Config)) {
         self.shared.storage.with_config(f);
     }
+    fn camera_revision(&self) -> u32 {
+        self.shared.storage.camera_revision()
+    }
+    fn with_camera_topics(&self, f: &mut dyn FnMut(&CameraTopics)) {
+        self.shared.storage.with_camera_topics(f);
+    }
     fn fs_ready(&self) -> bool {
         self.shared.storage.fs_ready()
     }
@@ -400,6 +407,15 @@ impl<P: Platform> StmLinkHost for Wire<'_, P> {
     }
     fn with_flow_config(&mut self, f: &mut dyn FnMut(&[FlowConfig; VALVE_COUNT as usize])) {
         self.shared.storage.with_flow_configs(f);
+    }
+    fn flow_reg_revision(&mut self) -> u32 {
+        self.shared.storage.flow_reg_revision()
+    }
+    fn flow_reg(&mut self) -> RegParams {
+        self.shared.storage.flow_reg()
+    }
+    fn take_flow_readings(&mut self, f: &mut dyn FnMut(u8, Reading)) {
+        self.shared.mqtt.take_flow_readings(f);
     }
     fn boot_load_source(&mut self) -> LoadSource {
         self.shared.storage.boot_load_source()
@@ -840,6 +856,9 @@ impl<P: Platform, W: AppWeb> AppHost for Modules<'_, P, W> {
         self.wire.storage.load_config(out, report, details);
         // Rust 2.2.8: the flow layer configuration next to the config
         self.wire.storage.load_flow_configs();
+        // Rust 2.2.16: the settings of the flow regulator and the topics of the cameras
+        self.wire.storage.load_flow_reg();
+        self.wire.storage.load_camera_topics();
     }
     fn set_active_config(&mut self, c: &Config) {
         self.wire.shared.storage.set_active_config(c);

@@ -8,6 +8,82 @@ release first. Each entry links to its source of truth. Everything not listed be
 NVS and LittleFS, the STM EEPROM and the STM warm state, in both directions: the C++ and the Rust
 firmware read what the other wrote ([PORTING.md](PORTING.md#contract-parity)).
 
+## 2.2.16-revamped
+
+The STM32 code is that of 2.2.9; only its version number changes, so the versions of the two MCUs
+stay equal.
+
+### ESP32: the flow layer makes no move to an end stop
+
+- A positioning of the flow layer is one service move of the pulses between the believed position
+  of the valve and its goal, then `skeep`. Up to 2.2.15 a positioning to a new position went to
+  the reference end stop first (`refSide`), with the warm-up moves of `preClose` and the lift of
+  `liftCounts`; a held valve took one move only between two positions that were not closed. Those
+  moves to an end stop are gone ([API.md](../revamped/API.md) "Flow layer",
+  [DESIGN.md](../revamped/DESIGN.md) section 6).
+- The believed position is counted on by the pulses of every move. After a restart of the ESP,
+  while the STM still keeps the valve, it is the position of the target that came back from
+  storage, and the valve is held as it is without a request. When the STM has no position of the
+  valve either (both restarted, a power loss) the same holds, and only `skeep` goes out: the layer
+  sends no `stgtp` to such a valve, which would make the STM run it to an end stop. A restart of
+  the STM alone leaves the count of the layer. Else the position is the STM's own, its % times a
+  hundredth of the opening stroke it learned, once the STM has driven the valve to `fallbackPct`.
+  The position of a stored target is where a positioning without a reading left the valve: the
+  steps the regulator made since are not in it.
+- The count has its 0 at the closed end stop: where a closing move ended at it, and in the STM's
+  own position. A curve that ran with the open reference (`refSide` `open`) up to 2.2.15 was
+  measured from the open end stop. Counted from the closed one its positions are off by the
+  opening stroke of the valve minus `strokeCounts`: between -174 and +240 pulses on ten valves,
+  one opening each. The readings of the camera correct the flow
+  ([API.md](../revamped/API.md) "The scale of the count").
+- The update moves no valve. A valve 2.2.15 closed stays at the closed end stop it was driven to
+  (count 0), and a valve the STM keeps at a target is held at the position of that target.
+- No end stop checks the count any more. The readings of the camera correct the flow (below), a
+  closing move that meets the closed end stop sets the count to 0, and a calibration ends it. A
+  valve of which neither the STM nor the layer has a position (a calibration that was stopped)
+  fails its positioning with arg2 -3 `no position` until a calibration gives the STM one.
+- A target of 0 takes a valve to its park position, `floorCounts` minus `parkCounts` (75 by
+  default), no longer to the closed end stop; a valve at or below it stays.
+- `refSide`, `preClose` and `liftCounts` are taken, checked and stored as before and no longer
+  change a move. The floor of R2 (a position of at least `floorCounts` + 60) is gone. `refDelta`
+  of `GET /api/valves/{n}/flow` is always null.
+- `POST /api/valves/{n}/flow/counts` moves the valve to the position with one move from where it
+  stands.
+- Events: 416 `flow_positioned` has the believed position as arg1 and no text. 417
+  `flow_position_failed` has the steps 1 (fallback target), 5 (the move) and 6 (keep).
+- The STM's own moves to an end stop stay as they are: its calibrations, the lease failsafe of a
+  valve it has no position of, and a target another client sends to such a valve.
+
+### ESP32: the flow regulator
+
+- A camera on the manifold publishes what it reads on the rotameter of each loop on MQTT. The ESP
+  subscribes to the topic that `POST /api/valves/{n}/flow/camera` names for a valve (NVS
+  `flowcam`). With `enabled` of `POST /api/flow/reg` (NVS `flowreg`, off by default) a held valve
+  with a target in l/min makes one step per reading until the reading is the target within
+  `deadbandLpm`: `gainPct` of the pulses the curve gives between the flow that was read and the
+  target, between `minStep` and `maxStep`. The rules of a float past the scale, of a loop without
+  a flow and of a closed valve, and the settings, are in [API.md](../revamped/API.md) "The flow
+  regulator".
+- Without a camera topic, with the regulator off or without a fresh reading a target in l/min is
+  one move by the curve.
+- `flow.lpm` of `GET /api/valves` and `GET /api/valves/{n}/flow` is the reading of the camera,
+  null without one, and `"over":true` takes its place while the float stands past the scale. Up to
+  2.2.15 it was the flow of the curve at the held position, which the controller does not measure.
+- MQTT `valves/<V>/flow` is `{"state":"held","targetLpm":1.000}`: `lpm` is gone. Home Assistant
+  loses the sensor `valves_flow_<R>`; the next discovery run deletes its config (357 entities, 369
+  before). The ESP publishes nothing on a camera topic and takes no message there for a command
+  ([MQTT.md](../revamped/MQTT.md) "Camera readings").
+- The dashboard shows the reading of the camera as the flow of a valve (`> scale` past the scale,
+  `–` without a reading), and in an open row the held position on the curve with the reading. It
+  no longer shows `refDelta`, the reference side and the warm-up close.
+- NVS: `flowreg` (28 B) and `flowcam` (22 B and the topics, at most 1162 B) are new keys with
+  their own magic, version and CRC; an older version ignores them, and a factory reset drops them.
+  Neither is part of `/api/config`.
+- RAM: the camera topics are a boot block of 1152 B on the heap; a save takes one transient block
+  of 1162 B. The image grows by 12,496 B to 1,226,464 B, 2,336 B under its budget of 1,228,800 B.
+- `tools/mock_api.py` has the two new routes, reads a rotameter per loop with the flow scenario and
+  shows `lpm`, `over` and `refDelta` as the firmware does.
+
 ## 2.2.15-revamped
 
 The STM32 code is that of 2.2.9; only its version number changes, so the versions of the two MCUs

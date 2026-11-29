@@ -173,7 +173,7 @@ None of these topics is a command topic, so that moves no valve.
 | `<main>valves/<V>/sync` | target delivery: `unknown`, `synced`, `pending`, `await_ack`, `await_verify`, `failed` | yes | setting | active valve |
 | `<main>valves/<V>/failsafe` | `off`, `lease` (regulator silent), `blocked` (blocked valve at its failsafe position) | yes | setting | active valve |
 | `<main>valves/<V>/problem` | `1` when the valve is blocked, failed, without contact, stale, its target is not confirmed, a temperature failed or its flow layer failed to position it, else `0` | yes | setting | active valve |
-| `<main>valves/<V>/flow` | `{"state":"held","lpm":1.000,"targetLpm":1.000}`, see "Feedback for regulators"; empty when the valve has no layer | yes | setting, the empty message always | active valve with the flow layer, with the valve data |
+| `<main>valves/<V>/flow` | `{"state":"held","targetLpm":1.000}` (with `lpm` up to Rust 2.2.15), see "Feedback for regulators"; empty when the valve has no layer | yes | setting, the empty message always | active valve with the flow layer, with the valve data |
 | `<main>diag/valves/<V>/lastMove` | `{"dir":"open","req":408,"cnt":395,"stop":"endstop","peak":299,"ms":15784}` | no | setting | v2, after each move |
 | `<main>diag/valves/<V>/earlyStops` | count since STM start (early stops the next move did not recover) | no | setting | v2, on change |
 | `<main>diag/valves/<V>/cmdRejected` | count since STM start | no | setting | v2, on change |
@@ -244,19 +244,22 @@ reject. Without **separate** the first message on `target` after a connect is
 taken for the retained copy of a valve with a target in l/min: it is ignored,
 whatever its %, and the flow stays. `target/set` works as ever.
 
-`valves/<V>/flow` reports the layer in one line of JSON, the values of `flow.state`,
-`flow.lpm` and `flow.targetLpm` in `GET /api/valves`:
+`valves/<V>/flow` reports the layer in one line of JSON, the values of `flow.state`
+and `flow.targetLpm` in `GET /api/valves`:
 
 ```json
-{"state":"held","lpm":1.000,"targetLpm":1.000}
+{"state":"held","targetLpm":1.000}
 ```
 
 - `state`: `unsupported`, `unknown`, `positioning`, `held`, `failed`;
-- `lpm`: the flow of the curve at the held position in l/min, `null` while the
-  position is not known;
 - `targetLpm`: the target in l/min, `null` for a target in %.
 
-It goes out with the valve data: on every full publish, and when one of the three
+Up to Rust 2.2.15 the message also had `lpm`, the flow of the curve at the held
+position. The controller does not measure a flow, so the member is gone (Rust
+2.2.16): the flow of a loop is what the camera on the manifold publishes on its
+own topic (below).
+
+It goes out with the valve data: on every full publish, and when one of the two
 changes at most every `minDelayS`. With **separate** the topic is
 `valves/<V>/flow/value`. A positioning that failed shows as `problem` = 1 and
 event 417.
@@ -266,6 +269,33 @@ the STM reports gets one empty retained message on it per connection, whatever
 **retained** says, so a layer switched off leaves no state at the broker, also one
 switched off while the ESP was away, and a retained message of Rust 2.2.10 goes as
 well. A subscriber of the topic must take the empty payload: it means no layer.
+
+### Camera readings (Rust 2.2.16)
+
+The flow regulator (API.md "The flow regulator") takes the flow of a loop from a
+camera on the manifold that reads its rotameter. `POST /api/valves/{n}/flow/camera`
+names the topic of the loop of a valve: any topic of the broker, not one under
+`<main>`. The ESP subscribes to each topic once, with QoS 0, also when two valves
+share it, and again when a topic changes. It publishes nothing there.
+
+```json
+{"lpm":1.25,"status":"ok"}
+```
+
+- `lpm`: the flow in l/min, rounded to 0.001; `null`: the frame gave no number;
+- `status`: `over` for a float past the end of the scale, `bad` for a frame
+  without a number; with any other text, or without the member, `lpm` is the
+  reading;
+- other members are ignored. A payload that is no JSON object, or an object with
+  neither member, is dropped.
+
+The first message of a topic after its subscription is dropped: it is the
+retained one, and its age is not known. A topic that was replaced stays
+subscribed in the session of the broker until the next clean session (a change
+of the topic settings); its messages are ignored. A message on a camera topic
+is never taken for a command. A reading counts for `staleS` of the regulator
+settings, so when a camera stops publishing the regulator stops on its loops
+after that time, and their valves stay where they are.
 
 ## Restart and broker loss
 
@@ -378,19 +408,19 @@ Per valve:
 | sensor (diagnostic) | `diag_calState_<R>` | ESP + STM | newDiag |
 | sensor (diagnostic, measurement) | `diag_coastOpen_<R>`, `diag_coastClose_<R>` (no unit, motor pulses) | ESP + STM | newDiag |
 | number | `valves_flowTarget_<R>` (flow target, L/min) | ESP + STM | flow layer enabled on the valve |
-| sensor (measurement) | `valves_flow_<R>` (flow of the curve, L/min) | ESP + STM | flow layer enabled on the valve |
 | sensor (diagnostic, enum) | `valves_flowState_<R>` (state of the layer) | ESP + STM | flow layer enabled on the valve |
 
 `valves_flowTarget_<R>` writes `valves/<V>/flow/set` with QoS 1: `min` 0, `max` the
 `qmax` of the valve, `step` 0.1, `device_class: volume_flow_rate`, `mode: box`,
 `command_template: {{ '%.3f' | format(value) }}`. It reads `targetLpm` from
 `valves/<V>/flow`, so it also shows a target set elsewhere, and unknown for a target
-in %. `valves_flow_<R>` (`lpm`, `device_class: volume_flow_rate`) and
-`valves_flowState_<R>` (`state`, `device_class: enum`) read the same topic. All three
-use `value_template: {{ value_json.<field> if value else None }}`: `null` and the
+in %. `valves_flowState_<R>` (`state`, `device_class: enum`) reads the same topic.
+Both use `value_template: {{ value_json.<field> if value else None }}`: `null` and the
 empty message of a layer switched off are unknown in Home Assistant, not a template
 error. `valves_target_<R>` stays the % of the stroke, and a value there ends the
-target in l/min.
+target in l/min. The sensor `valves_flow_<R>` of Rust 2.2.8 to 2.2.15 (the flow of
+the curve) is gone with `lpm` (Rust 2.2.16): the next discovery run deletes its
+config, and the flow of a loop is what its camera publishes.
 
 Per device:
 

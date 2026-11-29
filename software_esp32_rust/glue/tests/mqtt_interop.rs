@@ -4,7 +4,8 @@
 //! (`mqtt_client`: session with its last will, subscriptions, a target command and its retained
 //! clear, a button confirmed by the broker's echo, the HA status, discovery runs, a QoS 1 command
 //! kept by the persistent session while the task was away; a flow on `valves/<V>/flow/set`, the
-//! retained `valves/<V>/flow`, its entities and its clear). Ignored by default (needs the
+//! retained `valves/<V>/flow`, its entities and its clear; the reading of a camera on its own
+//! topic, with the retained message of every subscription dropped). Ignored by default (needs the
 //! `mosquitto` binary of the tools/rust image); run it with
 //!
 //! ```text
@@ -28,6 +29,7 @@ use vdm_esp_core::event_log::{
 };
 use vdm_esp_core::failsafe::HaStatus;
 use vdm_esp_core::flow_layer::{FlowState, FlowView};
+use vdm_esp_core::flow_reg::{CameraTopics, Reading};
 use vdm_esp_core::json_api::MqttState;
 use vdm_esp_core::link_policy::LinkState;
 use vdm_esp_core::stm_codec::Profile;
@@ -577,6 +579,8 @@ struct HostState {
     log: EventLog<64>,
     submitted: Vec<StmCommand>,
     ha_layout: u8,
+    cameras: Box<CameraTopics>,
+    camera_revision: u32,
 }
 
 struct Host {
@@ -610,6 +614,8 @@ impl Host {
                 log: EventLog::new(),
                 submitted: Vec::new(),
                 ha_layout: 2,
+                cameras: Box::default(),
+                camera_revision: 0,
             }),
         }
     }
@@ -621,6 +627,12 @@ impl Host {
         let mut s = self.s.lock().unwrap();
         s.snap.flow[0] = f;
         s.snap_revision += 1;
+    }
+    /// The camera of valve `valve` (0-based) publishes on `topic` from now on.
+    fn set_camera(&self, valve: u8, topic: &[u8]) {
+        let mut s = self.s.lock().unwrap();
+        assert!(s.cameras.set(valve, topic));
+        s.camera_revision += 1;
     }
     fn discovery_runs(&self) -> usize {
         let s = self.s.lock().unwrap();
@@ -660,6 +672,12 @@ impl MqttHost for Host {
     }
     fn with_config(&self, f: &mut dyn FnMut(&Config)) {
         f(&self.s.lock().unwrap().cfg);
+    }
+    fn camera_revision(&self) -> u32 {
+        self.s.lock().unwrap().camera_revision
+    }
+    fn with_camera_topics(&self, f: &mut dyn FnMut(&CameraTopics)) {
+        f(&self.s.lock().unwrap().cameras);
     }
     fn fs_ready(&self) -> bool {
         true
@@ -860,8 +878,9 @@ fn the_mqtt_task_end_to_end() {
 /// `valves/1/flow` with **separate**, on, as every data topic of a valve.
 const FLOW: &[u8] = b"VdMot/valves/1/flow/value";
 const FLOW_SET: &[u8] = b"VdMot/valves/1/flow/set";
-const FLOW_HELD: &[u8] = br#"{"state":"held","lpm":1.000,"targetLpm":1.000}"#;
+const FLOW_HELD: &[u8] = br#"{"state":"held","targetLpm":1.000}"#;
 const NUMBER_CONFIG: &[u8] = b"homeassistant/number/VdMot/valves_flowTarget_1/config";
+/// The flow sensor of Rust 2.2.8 to 2.2.15: the flow is the camera's to publish (Rust 2.2.16).
 const FLOW_CONFIG: &[u8] = b"homeassistant/sensor/VdMot/valves_flow_1/config";
 const STATE_CONFIG: &[u8] = b"homeassistant/sensor/VdMot/valves_flowState_1/config";
 
@@ -902,7 +921,6 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
         qmax_ml: 2700,
         state: FlowState::Held,
         known: true,
-        flow_ml: 1000,
         target_ml: Some(1000),
         ..FlowView::default()
     };
@@ -922,7 +940,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
     task.start(NoWatchdog);
     let mut seen = Vec::new();
 
-    // The topic goes out with the valve and stays at the broker; the three entities read it.
+    // The topic goes out with the valve and stays at the broker; the two entities read it.
     assert!(run_task(
         &mut task,
         &mut watcher,
@@ -939,12 +957,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
     assert!(number.contains(state_topic), "{number}");
     assert!(number.contains("\"command_topic\":\"VdMot/valves/1/flow/set\""));
     assert!(number.contains("value_json.targetLpm"), "{number}");
-    let flow = payload_of(&seen, FLOW_CONFIG);
-    assert!(flow.contains(state_topic), "{flow}");
-    assert!(
-        flow.contains("value_json.lpm") && flow.contains("L/min"),
-        "{flow}"
-    );
+    assert_eq!(payload_of(&seen, FLOW_CONFIG), "");
     let state = payload_of(&seen, STATE_CONFIG);
     assert!(state.contains(state_topic), "{state}");
     assert!(state.contains("value_json.state"), "{state}");
@@ -973,11 +986,10 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
     assert!(retained_under(broker.port, FLOW_SET).is_empty());
 
     // The new target of the snapshot goes out on change.
-    let moving = br#"{"state":"positioning","lpm":null,"targetLpm":1.250}"#;
+    let moving = br#"{"state":"positioning","targetLpm":1.250}"#;
     host.set_flow(FlowView {
         state: FlowState::Positioning,
         known: false,
-        flow_ml: 0,
         target_ml: Some(1250),
         ..held
     });
@@ -1015,7 +1027,7 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
         &|m| saw(m, FLOW, b"") && host.discovery_runs() > runs
     ));
     assert!(retained_under(broker.port, FLOW).is_empty());
-    for config in [NUMBER_CONFIG, FLOW_CONFIG, STATE_CONFIG] {
+    for config in [NUMBER_CONFIG, STATE_CONFIG] {
         assert!(saw(&seen, config, b""), "{config:?} not deleted");
         assert!(retained_under(broker.port, config).is_empty());
     }
@@ -1026,4 +1038,141 @@ fn the_flow_set_command_and_the_flow_topic_on_the_broker() {
         shared.status().commands_rejected == rejected + 1
     }));
     assert_eq!(host.submitted().len(), submitted);
+}
+
+/// The topic of the camera on the rotameter of a loop, and that of another one.
+const CAMERA: &[u8] = b"fm/rotameters/3/flow";
+const CAMERA_OTHER: &[u8] = b"fm/rotameters/4/flow";
+
+/// What the camera publishes for a loop, once a minute and retained.
+fn camera_payload(lpm: &str, status: &str) -> Vec<u8> {
+    format!(
+        r#"{{"lpm":{lpm},"n":1,"reasons":[],"spread":0.012,"status":"{status}","t":"2026-11-29T10:00:00Z"}}"#
+    )
+    .into_bytes()
+}
+
+/// Runs the task for at most `ms` and returns the readings the stm thread would take meanwhile:
+/// until there is one, or for all of `ms` with `all`.
+fn readings_within(
+    task: &mut Task<'_>,
+    watcher: &mut Conn,
+    shared: &MqttShared,
+    ms: u64,
+    all: bool,
+) -> Vec<(u8, Reading)> {
+    let got = Mutex::new(Vec::new());
+    let mut seen = Vec::new();
+    run_task(task, watcher, &mut seen, ms, &|_| {
+        let mut got = got.lock().unwrap();
+        shared.take_flow_readings(&mut |valve, r| got.push((valve, r)));
+        !all && !got.is_empty()
+    });
+    got.into_inner().unwrap()
+}
+
+#[test]
+#[ignore = "needs mosquitto: see the module doc"]
+fn the_camera_reading_of_a_loop_comes_from_the_broker() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let broker = Broker::start();
+    let mut watcher = client(60);
+    assert!(watcher.connect("127.0.0.1", broker.port, &args(b"watcher", None, true)));
+    // The cameras published before the controller came up: the broker holds their readings.
+    publish_qos1_with(broker.port, CAMERA, &camera_payload("0.9", "ok"), 31, true);
+    publish_qos1_with(
+        broker.port,
+        CAMERA_OTHER,
+        &camera_payload("0.4", "ok"),
+        32,
+        true,
+    );
+    let clock = StdClock(Instant::now());
+    let fs = MemFs::default();
+    let tcp = CuttableTcp::default();
+    let rtc = MemRtc(Mutex::new(vec![0; 64]));
+    let host = Host::new(broker.port);
+    host.set_camera(2, CAMERA);
+    let shared = MqttShared::default();
+    let ports = MqttPorts {
+        clock: &clock,
+        fs: &fs,
+        tcp: &tcp,
+        gate: &Grant,
+        rtc: &rtc,
+        rtc_offset: 0,
+        mac: [0x24, 0x0A, 0xC4, 0x12, 0x34, 0x56],
+    };
+    let mut task: Task<'_> = MqttClient::new(ports, &host, &shared);
+    task.begin();
+    task.start(NoWatchdog);
+
+    // The retained reading comes with the subscription and is of unknown age: not taken.
+    let got = readings_within(&mut task, &mut watcher, &shared, 3000, true);
+    assert_eq!(shared.status().state, MqttState::Connected);
+    assert_eq!(got, []);
+    // The next one is, with its long payload whole; a float past the scale too.
+    publish_qos1_with(broker.port, CAMERA, &camera_payload("1.25", "ok"), 33, true);
+    let got = readings_within(&mut task, &mut watcher, &shared, 3000, false);
+    assert_eq!(got, [(2, Reading::Flow(1250))]);
+    publish_qos1_with(
+        broker.port,
+        CAMERA,
+        &camera_payload("null", "over"),
+        34,
+        true,
+    );
+    let got = readings_within(&mut task, &mut watcher, &shared, 3000, false);
+    assert_eq!(got, [(2, Reading::Over)]);
+    // The loop of another camera is not this valve's.
+    publish_qos1_with(
+        broker.port,
+        CAMERA_OTHER,
+        &camera_payload("0.5", "ok"),
+        35,
+        true,
+    );
+    assert_eq!(
+        readings_within(&mut task, &mut watcher, &shared, 1000, true),
+        []
+    );
+
+    // Another topic for the valve: subscribed in the running session, its retained reading
+    // dropped again, the next one taken.
+    host.set_camera(2, CAMERA_OTHER);
+    assert_eq!(
+        readings_within(&mut task, &mut watcher, &shared, 2000, true),
+        []
+    );
+    publish_qos1_with(
+        broker.port,
+        CAMERA_OTHER,
+        &camera_payload("0.6", "ok"),
+        36,
+        true,
+    );
+    let got = readings_within(&mut task, &mut watcher, &shared, 3000, false);
+    assert_eq!(got, [(2, Reading::Flow(600))]);
+
+    // The connection drops: after the reconnect the retained reading is dropped once more.
+    tcp.cut();
+    assert_eq!(
+        readings_within(&mut task, &mut watcher, &shared, 8000, true),
+        []
+    );
+    assert_eq!(shared.status().reconnects, 2);
+    publish_qos1_with(
+        broker.port,
+        CAMERA_OTHER,
+        &camera_payload("0.7", "ok"),
+        37,
+        true,
+    );
+    let got = readings_within(&mut task, &mut watcher, &shared, 3000, false);
+    assert_eq!(got, [(2, Reading::Flow(700))]);
+
+    // None of this was a command.
+    assert_eq!(shared.status().commands_rejected, 0);
+    assert_eq!(shared.regulator_state().command_seq, 0);
+    assert!(host.submitted().is_empty());
 }

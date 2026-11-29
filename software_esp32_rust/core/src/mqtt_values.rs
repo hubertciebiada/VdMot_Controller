@@ -305,11 +305,10 @@ pub fn valve_compat_key(v: &ValveState) -> u32 {
 }
 
 /// [`valve_compat_key`] over what `valves/<V>/flow` shows as well: the valve goes out on change
-/// when the state of its layer, its held flow or its target in l/min moved. A valve without the
-/// layer has the same default view every time.
+/// when the state of its layer or its target in l/min moved. A valve without the layer has the
+/// same default view every time.
 pub fn valve_publish_key(v: &ValveState, f: &FlowView) -> u32 {
-    let c = crc32(&[f.state as u8, u8::from(f.known)], valve_compat_key(v));
-    let c = crc32(&f.flow_ml.to_le_bytes(), c);
+    let c = crc32(&[f.state as u8], valve_compat_key(v));
     let target = f.target_ml.map_or(0, |ml| u32::from(ml) + 1);
     crc32(&target.to_le_bytes(), c)
 }

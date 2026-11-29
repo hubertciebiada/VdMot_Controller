@@ -6,7 +6,9 @@
 //! valve or four other slots per pass, two changed slots per pass, four diag messages per pass),
 //! the inbound commands with their retained clears, the button gate and the target latch, the
 //! Home Assistant status and the regulator state of the failsafe lease, the events of the log,
-//! and the HA discovery runs with their list file `/HADiscovery.cfg`.
+//! and the HA discovery runs with their list file `/HADiscovery.cfg`. Rust 2.2.16: the readings
+//! of the cameras on the rotameters, each on its own topic, taken by the poll callback for the
+//! stm thread ([`MqttShared::take_flow_readings`]) and never queued as commands.
 //!
 //! What the task needs from the other glue modules comes through [`MqttHost`] (one method per
 //! C++ call into `app`, `storage`, `logger`, `net` and `ota`); what it hands to them lives in
@@ -35,6 +37,7 @@ use vdm_esp_core::failsafe::{
     failsafe_kind_name, lease_state_name, HaStatus, LeaseState, RegulatorInput,
 };
 use vdm_esp_core::flow_layer::{FlowState, FlowView};
+use vdm_esp_core::flow_reg::{parse_reading, CameraTopics, Reading, CAMERA_TOPIC_MAX};
 use vdm_esp_core::ha_discovery::{
     build_discovery_context, discovery_input_key, DiscoveryContext, DiscoveryInputs, DiscoveryPlan,
     DiscoveryPort, DiscoveryRun, DiscoveryRunPhase, DISCOVERY_PAYLOAD_MAX,
@@ -144,9 +147,9 @@ const MESSAGE_BUF: usize = MESSAGE_MAX + 1;
 /// writeProfileJson() of PROFILE_MAX_SAMPLES samples with the largest values:
 /// {"valve":12,"count":32,"samples":[[4294967295,65535],...]} is 643 bytes.
 const PROFILE_JSON_MAX: usize = 643;
-/// write_flow_state_json() with the longest state and flow:
-/// {"state":"positioning","lpm":65.535,"targetLpm":65.535} is 55 bytes.
-const FLOW_JSON_MAX: usize = 55;
+/// write_flow_state_json() with the longest state and target:
+/// {"state":"positioning","targetLpm":65.535} is 42 bytes.
+const FLOW_JSON_MAX: usize = 42;
 /// The read buffer of the list file (C++ `storage::kFileBufferSize`, its stdio buffer).
 const LIST_BUFFER: usize = 512;
 /// HA discovery layout of 2.1 (storage `haLayout`).
@@ -200,6 +203,10 @@ pub struct MqttShared {
     calib: Mutex<CalibEndTracker>,
     reconnect: AtomicBool,
     discovery: Mutex<Option<DiscoveryAction>>,
+    /// Rust 2.2.16: what the camera of each valve read since the stm thread last took the
+    /// readings, and whether there is one to take.
+    readings: Mutex<[Option<Reading>; N_VALVES]>,
+    readings_pending: AtomicBool,
 }
 
 /// A lock that a panic elsewhere cannot poison for good (the firmware aborts on a panic).
@@ -237,6 +244,35 @@ impl MqttShared {
         *lock(&self.discovery) = Some(a);
     }
 
+    /// The stm thread takes what the cameras read since its last call (Rust 2.2.16):
+    /// `f(valve, reading)` once per valve (0-based) with a reading, its newest. The readings are
+    /// copied out under the lock, `f` runs without it.
+    pub fn take_flow_readings(&self, f: &mut dyn FnMut(u8, Reading)) {
+        if !self.readings_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let taken = core::mem::take(&mut *lock(&self.readings));
+        for (valve, reading) in (0u8..).zip(taken) {
+            if let Some(r) = reading {
+                f(valve, r);
+            }
+        }
+    }
+
+    /// The mqtt thread: a camera read `r` on the loops of the valves of `mask` (bit 0: the first
+    /// valve). A reading the stm thread did not take yet gives way to it.
+    fn store_readings(&self, mask: u16, r: Reading) {
+        {
+            let mut readings = lock(&self.readings);
+            for (valve, slot) in readings.iter_mut().enumerate() {
+                if mask >> valve & 1 != 0 {
+                    *slot = Some(r);
+                }
+            }
+        }
+        self.readings_pending.store(true, Ordering::Release);
+    }
+
     fn set_state(&self, state: MqttState, rc: i8) {
         let mut s = lock(&self.status);
         s.state = state;
@@ -271,6 +307,10 @@ pub trait MqttHost {
     fn config_revision(&self) -> u32;
     /// `storage::getConfig()`: calls `f` with the active config.
     fn with_config(&self, f: &mut dyn FnMut(&Config));
+    /// Rust 2.2.16: `StorageShared::camera_revision()`, +1 whenever the camera topics changed.
+    fn camera_revision(&self) -> u32;
+    /// Rust 2.2.16: calls `f` with the MQTT topics of the camera readings (under their lock).
+    fn with_camera_topics(&self, f: &mut dyn FnMut(&CameraTopics));
     /// `storage::fsReady()`: LittleFS is mounted.
     fn fs_ready(&self) -> bool;
     /// `storage::haCleanupDone()`: the first-run cleanup of the legacy discovery ran.
@@ -326,6 +366,12 @@ impl<T: MqttHost + ?Sized> MqttHost for &T {
     }
     fn with_config(&self, f: &mut dyn FnMut(&Config)) {
         (**self).with_config(f)
+    }
+    fn camera_revision(&self) -> u32 {
+        (**self).camera_revision()
+    }
+    fn with_camera_topics(&self, f: &mut dyn FnMut(&CameraTopics)) {
+        (**self).with_camera_topics(f)
     }
     fn fs_ready(&self) -> bool {
         (**self).fs_ready()
@@ -904,6 +950,31 @@ fn segment(segments: &Segments, i: usize) -> &[u8] {
     segments.get(i).map(|s| s.as_slice()).unwrap_or_default()
 }
 
+/// The first look of the poll callback at a message (Rust 2.2.16). One on the topic of a camera
+/// is what it read on the loops of its valves, and goes to the stm thread through `shared`. The
+/// first message of a valve after a subscription is dropped: it is the retained one, of unknown
+/// age (`primed`: the valves past it). A payload that is no reading is dropped too. True for
+/// every message on a camera topic: none of them is a command.
+fn camera_message<H: MqttHost>(
+    host: &H,
+    shared: &MqttShared,
+    primed: &mut u16,
+    topic: &[u8],
+    payload: &[u8],
+) -> bool {
+    let mut valves = 0;
+    host.with_camera_topics(&mut |t| valves = t.valves_of(topic));
+    if valves == 0 {
+        return false;
+    }
+    let due = valves & *primed;
+    *primed |= valves;
+    if let Some(r) = parse_reading(payload) {
+        shared.store_readings(due, r);
+    }
+    true
+}
+
 /// The MQTT task.
 pub struct MqttClient<'a, C, F, N, G, R, W, H>
 where
@@ -954,6 +1025,10 @@ where
     latch: TargetLatch,
     latch_cursor: u8,
     regulator: RegulatorWatch,
+    // camera readings (Rust 2.2.16): the revision of the subscribed topics, and the valves
+    // (bit 0: the first) past the first message since their subscription
+    cam_revision: u32,
+    cam_primed: u16,
     // session
     offline_sent: bool,
     connected: bool,
@@ -1016,6 +1091,8 @@ where
             latch: TargetLatch::default(),
             latch_cursor: 0,
             regulator: RegulatorWatch::default(),
+            cam_revision: 0,
+            cam_primed: 0,
             offline_sent: false,
             connected: false,
             pacer: ReconnectPacer::new(BACKOFF_MIN_MS, BACKOFF_MAX_MS),
@@ -1092,6 +1169,9 @@ where
             return WAIT_MS;
         }
         self.pacer.tick(now, true);
+        if self.host.camera_revision() != self.cam_revision {
+            self.subscribe_cameras();
+        }
         let requested = lock(&self.out.shared.discovery).take();
         if let Some(a) = requested {
             // without memory for the run the request stays for the next pass
@@ -1575,12 +1655,16 @@ where
         }
     }
 
-    /// One poll of the connection plus the handling of what it delivered.
+    /// One poll of the connection plus the handling of what it delivered. A camera reading is
+    /// taken by the callback and never queued as a command.
     fn pump(&mut self) {
-        let inbound = &mut self.inbound;
-        self.out
-            .conn
-            .poll(|topic, payload| inbound.push(topic, payload));
+        let (inbound, host, primed) = (&mut self.inbound, &self.host, &mut self.cam_primed);
+        let shared = self.out.shared;
+        self.out.conn.poll(|topic, payload| {
+            if !camera_message(host, shared, primed, topic, payload) {
+                inbound.push(topic, payload);
+            }
+        });
         self.drain_inbound();
     }
 
@@ -2381,6 +2465,34 @@ where
             self.out.conn.subscribe(&sub.filter, sub.qos);
             i += 1;
         }
+        self.subscribe_cameras();
+    }
+
+    /// The topics of the camera readings (Rust 2.2.16), absolute and at QoS 0: one subscription
+    /// per topic, also when two valves share it. The broker sends the retained message of a
+    /// topic with every subscription, so every valve waits for its first message again.
+    fn subscribe_cameras(&mut self) {
+        self.cam_revision = self.host.camera_revision();
+        self.cam_primed = 0;
+        for valve in 0..VALVE_COUNT {
+            let mut filter = [0u8; CAMERA_TOPIC_MAX];
+            let mut n = 0;
+            self.host.with_camera_topics(&mut |t| {
+                let topic = t.get(valve);
+                // the topic of an earlier valve is subscribed already
+                if (0..valve).all(|v| t.get(v) != topic) {
+                    if let Some(cell) = filter.get_mut(..topic.len()) {
+                        cell.copy_from_slice(topic);
+                        n = topic.len();
+                    }
+                }
+            });
+            if n > 0 {
+                self.out
+                    .conn
+                    .subscribe(filter.get(..n).unwrap_or_default(), 0);
+            }
+        }
     }
 
     fn on_disconnected(&mut self) {
@@ -2418,6 +2530,8 @@ where
 mod rig;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cam;
 #[cfg(test)]
 mod tests_eq;
 #[cfg(test)]

@@ -540,3 +540,77 @@ fn task_the_flow_configuration_follows_its_revision() {
     assert!(rig.host.s().published.flow[2].enabled);
     assert!(stm.requests_of("skeep").is_empty());
 }
+
+#[test]
+fn task_the_settings_of_the_flow_regulator_follow_their_revision() {
+    let rig = Rig::new();
+    rig.host.s().load_source = LoadSource::Stored;
+    let stm = rig.stm();
+    stm.protocol(3);
+    let at_start = RegParams {
+        gain_pct: 40,
+        ..RegParams::DEFAULT
+    };
+    rig.host.s().flow_reg = at_start;
+    let mut link = rig.link();
+    link.begin();
+    {
+        let (clock, host) = (rig.dev.clock.clone(), rig.host.clone());
+        rig.dev.clock.on_sleep(move |_| {
+            let mut s = host.s();
+            if clock.ms() == 3000 {
+                s.flow_reg.gain_pct = 50; // no new revision: not read
+            }
+            if clock.ms() == 9000 {
+                s.flow_reg.enabled = true;
+                s.flow_reg_revision += 1;
+            }
+        });
+    }
+    // The start of the thread hands the session the settings; a pass reads them again only
+    // with a new revision.
+    rig.run_task(&mut link, 6000);
+    assert_eq!(*link.session().flow().reg(), at_start);
+    rig.run_task(&mut link, 6000);
+    let now = RegParams {
+        enabled: true,
+        gain_pct: 50,
+        ..RegParams::DEFAULT
+    };
+    assert_eq!(*link.session().flow().reg(), now);
+}
+
+#[test]
+fn task_what_the_cameras_read_reaches_the_flow_layer_of_the_session() {
+    let rig = Rig::new();
+    rig.host.s().load_source = LoadSource::Stored;
+    let stm = rig.stm();
+    stm.protocol(3);
+    let mut link = rig.link();
+    link.begin();
+    {
+        let (clock, host) = (rig.dev.clock.clone(), rig.host.clone());
+        rig.dev.clock.on_sleep(move |_| {
+            let mut s = host.s();
+            if clock.ms() == 2000 {
+                s.readings.push((2, Reading::Flow(1250)));
+            }
+            if clock.ms() == 2500 {
+                s.readings.push((2, Reading::Flow(1300)));
+                s.readings.push((11, Reading::Over));
+            }
+        });
+    }
+    rig.run_task(&mut link, 4000);
+    // every pass took what was there
+    assert!(rig.host.s().readings.is_empty());
+    let flow = link.session().flow();
+    assert_eq!(flow.view(2).reading, Some(Reading::Flow(1300)));
+    assert_eq!(flow.view(11).reading, Some(Reading::Over));
+    assert_eq!(flow.view(0).reading, None);
+    // ... and the snapshot of the other threads shows them
+    let s = rig.host.s();
+    assert_eq!(s.published.flow[2].reading, Some(Reading::Flow(1300)));
+    assert_eq!(s.published.flow[11].reading, Some(Reading::Over));
+    assert_eq!(s.published.flow[0].reading, None);
+}

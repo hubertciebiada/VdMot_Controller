@@ -8,6 +8,9 @@ use vdm_esp_core::config::ValveConfig;
 use vdm_esp_core::event_log::parse_severity;
 use vdm_esp_core::file_manager::{write_files_json, FileEntry};
 use vdm_esp_core::flow_layer::{patch_flow_config_json, FlowView};
+use vdm_esp_core::flow_reg::{
+    parse_camera_topic_json, patch_reg_params_json, write_reg_params_members,
+};
 use vdm_esp_core::json_api::{
     write_events_json, write_flash_status_json, write_health_json, write_motor_json,
     write_profile_json, write_sensors_json, write_status_json, write_valve_flow_json,
@@ -614,6 +617,80 @@ where
             return send_error(req, 500, "nvs", b"flow config not saved");
         }
         self.flow_document(req, w, valve);
+    }
+
+    // ------------------------------------------------------------ flow regulator (Rust 2.2.16)
+
+    /// The document of GET and POST /api/flow/reg: the settings of the flow regulator, one set
+    /// for the valves of the controller.
+    fn flow_reg_document(&self, req: &mut dyn HttpRequest, w: &mut WorkSet) {
+        let reg = self.storage.shared().flow_reg();
+        self.document(req, &mut w.response, None, |jw| {
+            jw.begin_object();
+            write_reg_params_members(jw, &reg);
+            jw.end_object();
+            jw.ok()
+        });
+    }
+
+    /// GET /api/flow/reg.
+    pub(super) fn flow_reg(&self, req: &mut dyn HttpRequest, w: &mut WorkSet) {
+        self.flow_reg_document(req, w);
+    }
+
+    /// POST /api/flow/reg: the members of the body patch the settings of the flow regulator
+    /// (core `patch_reg_params_json`), which are saved to NVS and answered like the GET; `400
+    /// malformed` / `invalid` (an unknown key) / `out_of_range` with the rule as the detail,
+    /// nothing changed; `500 nvs` when they cannot be saved.
+    pub(super) fn flow_reg_set(&self, req: &mut dyn HttpRequest, w: &mut WorkSet, body: &[u8]) {
+        let mut reg = self.storage.shared().flow_reg();
+        if let Err(e) = patch_reg_params_json(&mut reg, body) {
+            return send_flow_error(req, e);
+        }
+        if !self.storage.save_flow_reg(&reg) {
+            return send_error(req, 500, "nvs", b"flow regulator settings not saved");
+        }
+        self.flow_reg_document(req, w);
+    }
+
+    /// The document of GET and POST /api/valves/{n}/flow/camera: `{"valve":n,"topic":"..."}`,
+    /// the MQTT topic on which the camera publishes the flow of the loop of the valve; empty
+    /// without a camera.
+    fn flow_camera_document(&self, req: &mut dyn HttpRequest, w: &mut WorkSet, valve: u8) {
+        let shared = self.storage.shared();
+        self.document(req, &mut w.response, None, |jw| {
+            jw.begin_object();
+            jw.kv("valve", u32::from(valve) + 1);
+            shared.with_camera_topics(|t| jw.kv("topic", t.get(valve)));
+            jw.end_object();
+            jw.ok()
+        });
+    }
+
+    /// GET /api/valves/{n}/flow/camera.
+    pub(super) fn flow_camera(&self, req: &mut dyn HttpRequest, w: &mut WorkSet, valve: u8) {
+        self.flow_camera_document(req, w, valve);
+    }
+
+    /// POST /api/valves/{n}/flow/camera: `{"topic":"..."}` is the topic of the camera of the
+    /// valve from now on (empty: none), saved to NVS and answered like the GET; `400 malformed`
+    /// / `invalid` (an unknown key) / `out_of_range` (longer than 95 bytes, a wildcard, an
+    /// escape), nothing changed; `500 nvs` when it cannot be saved.
+    pub(super) fn flow_camera_set(
+        &self,
+        req: &mut dyn HttpRequest,
+        w: &mut WorkSet,
+        valve: u8,
+        body: &[u8],
+    ) {
+        let topic = match parse_camera_topic_json(body) {
+            Ok(topic) => topic,
+            Err(e) => return send_flow_error(req, e),
+        };
+        if !self.storage.save_camera_topic(valve, topic) {
+            return send_error(req, 500, "nvs", b"camera topic not saved");
+        }
+        self.flow_camera_document(req, w, valve);
     }
 
     /// GET /api/valves/{n}/profile: 404 without one.

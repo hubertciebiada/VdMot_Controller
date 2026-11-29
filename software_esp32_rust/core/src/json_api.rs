@@ -19,6 +19,7 @@ use crate::failsafe::{
     HaStatus, LeaseMode, LeaseStatus,
 };
 use crate::flow_layer::{flow_state_name, write_flow_config_json, FlowConfig, FlowState, FlowView};
+use crate::flow_reg::Reading;
 use crate::json_writer::JsonWriter;
 use crate::link_policy::{link_state_name, LinkState, LinkStats};
 use crate::net_policy::{net_evidence_name, NetEvidence};
@@ -626,28 +627,40 @@ static NO_FLOW: FlowView = FlowView {
     known: false,
     counts: 0,
     target_counts: 0,
-    flow_ml: 0,
     pct: 0,
     target_ml: None,
+    reading: None,
     last_valid: false,
     last_ms: 0,
     last_peak: 0,
-    ref_delta: None,
 };
 
 /// `{"enabled":..,"state":"off|unsupported|unknown|positioning|held|failed","counts":n|null,
 /// "targetCounts":n,"lpm":1.000|null,"targetLpm":1.000|null,"ms":n|null,"peak":12.3|null}`: the
-/// held position (pulses from the reference end stop, the flow of the curve there) while it is
-/// known, the pulses of the current or last positioning, the target in l/min (null: a target in
-/// %), the duration and the peak current (mA, one decimal) of the final move of the last
-/// positioning.
+/// believed position (pulses above the closed end stop) while it is known, the pulses of the
+/// current or last positioning, the flow the camera reads on the rotameter of the loop (Rust
+/// 2.2.16; null: no reading, one older than `staleS`, or no number in it), the target in l/min
+/// (null: a target in %), the duration and the peak current (mA, one decimal) of the last move
+/// of a positioning. While the float stands past the scale `"over":true` takes the place of
+/// `lpm` (a response with all 12 valves has no room for both members).
 pub fn write_flow_json(jw: &mut JsonWriter<'_>, f: &FlowView) {
     jw.begin_object();
     jw.kv("enabled", f.enabled);
     jw.kv("state", flow_state_name(f.state));
     jw.kv("counts", f.known.then_some(f.counts));
     jw.kv("targetCounts", f.target_counts);
-    write_flow_lpm(jw, f);
+    match f.reading {
+        Some(Reading::Over) => jw.kv("over", true),
+        Some(Reading::Flow(ml)) => {
+            jw.key("lpm");
+            jw.fixed(i32::from(ml), 3);
+        }
+        _ => {
+            jw.key("lpm");
+            jw.null_value();
+        }
+    }
+    write_target_lpm(jw, f);
     jw.kv("ms", f.last_valid.then_some(f.last_ms));
     jw.key("peak");
     if f.last_valid {
@@ -658,14 +671,8 @@ pub fn write_flow_json(jw: &mut JsonWriter<'_>, f: &FlowView) {
     jw.end_object();
 }
 
-/// `"lpm":1.000|null,"targetLpm":1.000|null`.
-fn write_flow_lpm(jw: &mut JsonWriter<'_>, f: &FlowView) {
-    jw.key("lpm");
-    if f.known {
-        jw.fixed(f.flow_ml.min(i32::MAX as u32) as i32, 3);
-    } else {
-        jw.null_value();
-    }
+/// `"targetLpm":1.000|null`.
+fn write_target_lpm(jw: &mut JsonWriter<'_>, f: &FlowView) {
     jw.key("targetLpm");
     match f.target_ml {
         Some(ml) => jw.fixed(i32::from(ml), 3),
@@ -673,17 +680,19 @@ fn write_flow_lpm(jw: &mut JsonWriter<'_>, f: &FlowView) {
     }
 }
 
-/// MQTT `valves/<V>/flow`: `{"state":"held","lpm":1.000,"targetLpm":1.000}`, the members of
-/// [`write_flow_json`] an automation reads.
+/// MQTT `valves/<V>/flow`: `{"state":"held","targetLpm":1.000}`, the state of the layer and the
+/// target. The flow itself is not the controller's to tell (Rust 2.2.16): the camera on the
+/// manifold reads and publishes it.
 pub fn write_flow_state_json(jw: &mut JsonWriter<'_>, f: &FlowView) {
     jw.begin_object();
     jw.kv("state", flow_state_name(f.state));
-    write_flow_lpm(jw, f);
+    write_target_lpm(jw, f);
     jw.end_object();
 }
 
 /// `GET/POST /api/valves/{n}/flow`: `{"valve":n,"config":{write_flow_config_json},
-/// "flow":{write_flow_json},"refDelta":n|null,"curveCut":false}`; `curve_cut` (Rust 2.2.15): the
+/// "flow":{write_flow_json},"refDelta":null,"curveCut":false}`; `refDelta` was a measure of the
+/// moves to the open end stop, which no longer exist (Rust 2.2.16); `curve_cut` (Rust 2.2.15): the
 /// valve keeps 16 points of NVS `flow` that `flowpts` did not vouch for at the last load, which
 /// may be 16 of a longer curve. Returns jw.ok().
 pub fn write_valve_flow_json(
@@ -699,7 +708,8 @@ pub fn write_valve_flow_json(
     write_flow_config_json(jw, c);
     jw.key("flow");
     write_flow_json(jw, f);
-    jw.kv("refDelta", f.ref_delta.map(i32::from));
+    jw.key("refDelta");
+    jw.null_value();
     jw.kv("curveCut", curve_cut);
     jw.end_object();
     jw.ok()

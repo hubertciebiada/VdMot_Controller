@@ -751,10 +751,14 @@ fn flow_configs(valve: usize, enabled: bool) -> [FlowConfig; 12] {
     all
 }
 
-/// A protocol 3 STM of 2.2.8 with the layer on valve 0, the link up.
+/// A protocol 3 STM of 2.2.8 with the layer on valve 0, the link up. The STM stands at its
+/// target of 50 % and drives a valve to a new one at once; it makes 31 pulses per % (a stroke of
+/// 3120 learned).
 fn flow_rig() -> Rig {
     let mut r = Rig::new(3, 0x001);
     r.stm_mut().version = String::from("2.2.8-revamped_C2 1712345678 ");
+    r.stm_mut().drives = true;
+    r.stm_mut().pos = [50; 12];
     r.start();
     r.s.apply_flow_config(&flow_configs(0, true));
     r.run(10_000);
@@ -773,13 +777,10 @@ fn flow_layer_positions_a_valve_with_svmov_and_skeep_and_reports_the_flow_percen
     let t = r.target(0, 37, TargetSource::Web);
     r.command(&t);
     r.run(30_000);
-    // The fallback target (the STM held 50), the reference close over the stroke (3350), the
-    // opening move to 37 % of 2400 pulses, the keep.
+    // The fallback target (the STM held 50), which the STM drives the valve to: 15 % are 465
+    // pulses. Then one opening move to 37 % of 2400 pulses and the keep: no move to an end stop.
     assert_eq!(r.stm().lines_of("stgtp"), ["stgtp 0 15"]);
-    assert_eq!(
-        r.stm().lines_of("svmov"),
-        ["svmov 0 1 3350 34", "svmov 0 0 888 30"]
-    );
+    assert_eq!(r.stm().lines_of("svmov"), ["svmov 0 0 423 30"]);
     assert_eq!(r.stm().lines_of("skeep"), ["skeep 0 1"]);
     assert!(r.stm().keep[0]);
     assert_eq!(r.stm().target[0], 15);
@@ -789,10 +790,7 @@ fn flow_layer_positions_a_valve_with_svmov_and_skeep_and_reports_the_flow_percen
     assert_eq!(v.source, TargetSource::Web);
     let f = r.port().last.flow[0];
     assert_eq!(f.state, FlowState::Held);
-    assert_eq!(
-        (f.counts, f.flow_ml, f.pct, f.target_counts),
-        (888, 1000, 37, 888)
-    );
+    assert_eq!((f.counts, f.pct, f.target_counts), (888, 37, 888));
     assert!(f.last_valid);
     assert_eq!((f.last_ms, f.last_peak), (8123, 412));
     let done = r.port().with_code(EventCode::FlowPositioned);
@@ -805,7 +803,7 @@ fn flow_layer_positions_a_valve_with_svmov_and_skeep_and_reports_the_flow_percen
     r.run(600_000);
     r.command(&t);
     r.run(10_000);
-    assert_eq!(r.count("svmov"), 2);
+    assert_eq!(r.count("svmov"), 1);
     assert_eq!(r.count("stgtp"), 1);
     assert_eq!(r.port().last.flow[0].state, FlowState::Held);
     // The target persisted is the flow target.
@@ -820,16 +818,12 @@ fn flow_layer_counts_command_positions_at_once_and_a_reboot_positions_again() {
     r.command(&t);
     r.run(30_000);
     assert_eq!(r.port().last.flow[0].state, FlowState::Held);
-    // 700 corrected pulses: the close from the held position + 500, the opening move, the
-    // keep; 29 % of the stroke.
+    // 700 pulses: one closing move from the 888 held, the keep; 29 % of the stroke.
     let mut c = cmd(StmCommandType::FlowCounts, 0);
     c.counts = 700;
     r.command(&c);
     r.run(30_000);
-    assert_eq!(
-        r.stm().lines_of("svmov")[2..],
-        ["svmov 0 1 1388 34", "svmov 0 0 700 30"]
-    );
+    assert_eq!(r.stm().lines_of("svmov")[1..], ["svmov 0 1 188 34"]);
     assert_eq!(r.count("skeep"), 2);
     let f = r.port().last.flow[0];
     assert_eq!((f.state, f.counts, f.pct), (FlowState::Held, 700, 29));
@@ -837,14 +831,11 @@ fn flow_layer_counts_command_positions_at_once_and_a_reboot_positions_again() {
     assert_eq!(r.port().last.valves[0].desired, 37);
     assert_eq!(r.count("stgtp"), 1);
     // An STM reboot: the hold is lost (event), the fallback goes out again (the STM target is
-    // 50 after its start), the valve is positioned from the stroke.
+    // 50 after its start) and the STM drives the valve there; one move to the target from it.
     let now = r.now;
     r.stm_mut().reset(u64::from(now));
     r.run(60_000);
     assert!(r.port().has(EventCode::StmRebootDetected));
-    // The keep flag is gone with the STM's RAM (the valve data comes before the reboot is
-    // detected), then the new session: hold-lost events, the fallback target again (the STM
-    // target is 50 after its start), the valve positioned from the stroke.
     let lost = r.port().with_code(EventCode::FlowHoldLost);
     assert!(!lost.is_empty());
     assert!(lost.iter().all(|e| e.valve == 0));
@@ -853,11 +844,7 @@ fn flow_layer_counts_command_positions_at_once_and_a_reboot_positions_again() {
         r.stm().lines_of("stgtp").last().map(String::as_str),
         Some("stgtp 0 15")
     );
-    let svmov = r.stm().lines_of("svmov");
-    assert_eq!(
-        svmov[svmov.len() - 2..],
-        ["svmov 0 1 3350 34", "svmov 0 0 888 30"]
-    );
+    assert_eq!(r.stm().lines_of("svmov")[2..], ["svmov 0 0 423 30"]);
     assert!(r.count("skeep") >= 3);
     assert_eq!(r.port().last.flow[0].state, FlowState::Held);
     assert_eq!(r.port().last.valves[0].position, 37);
@@ -871,10 +858,7 @@ fn flow_layer_a_target_in_l_min_goes_through_the_curve_and_stops_at_qmax() {
     t.flow_ml = Some(1000);
     r.command(&t);
     r.run(30_000);
-    assert_eq!(
-        r.stm().lines_of("svmov"),
-        ["svmov 0 1 3350 34", "svmov 0 0 888 30"]
-    );
+    assert_eq!(r.stm().lines_of("svmov"), ["svmov 0 0 423 30"]);
     let v = r.port().last.valves[0];
     assert_eq!((v.desired, v.flow_target()), (37, Some(1000)));
     assert_eq!(v.source, TargetSource::Web);
@@ -886,7 +870,7 @@ fn flow_layer_a_target_in_l_min_goes_through_the_curve_and_stops_at_qmax() {
     r.run(10_000);
     let v = r.port().last.valves[0];
     assert_eq!((v.desired, v.flow_target()), (37, Some(1060)));
-    assert_eq!(r.stm().lines_of("svmov")[2..], ["svmov 0 0 11 30"]);
+    assert_eq!(r.stm().lines_of("svmov")[1..], ["svmov 0 0 11 30"]);
     // Above qmax it is qmax.
     r.now = r.now.wrapping_add(300_000);
     t.flow_ml = Some(u16::MAX);
@@ -894,8 +878,8 @@ fn flow_layer_a_target_in_l_min_goes_through_the_curve_and_stops_at_qmax() {
     r.run(10_000);
     let v = r.port().last.valves[0];
     assert_eq!((v.desired, v.flow_target()), (49, Some(2600)));
-    assert_eq!(r.stm().lines_of("svmov")[3..], ["svmov 0 0 281 30"]);
-    // A target in % ends it.
+    assert_eq!(r.stm().lines_of("svmov")[2..], ["svmov 0 0 281 30"]);
+    // A target in % ends it: down to 960, and the play of 30 pulses below it.
     r.now = r.now.wrapping_add(300_000);
     let t = r.target(0, 40, TargetSource::Web);
     r.command(&t);
@@ -903,11 +887,21 @@ fn flow_layer_a_target_in_l_min_goes_through_the_curve_and_stops_at_qmax() {
     let v = r.port().last.valves[0];
     assert_eq!((v.desired, v.flow_target()), (40, None));
     assert_eq!(r.port().last.flow[0].target_ml, None);
-    // (a close of this STM always meets the end stop: the positioning goes on from there)
+    assert_eq!(r.stm().lines_of("svmov")[3..], ["svmov 0 1 250 34"]);
+    assert_eq!(r.port().last.flow[0].counts, 930);
+    // A closing move that meets the closed end stop: the valve stands at 0, and opens to its
+    // target from there.
+    r.stm_mut().close_end[0] = Some(97);
+    r.now = r.now.wrapping_add(300_000);
+    let t = r.target(0, 30, TargetSource::Web);
+    r.command(&t);
+    r.run(10_000);
     assert_eq!(
         r.stm().lines_of("svmov")[4..],
-        ["svmov 0 1 220 34", "svmov 0 1 3350 34", "svmov 0 0 960 30"]
+        ["svmov 0 1 240 34", "svmov 0 0 720 30"]
     );
+    let f = r.port().last.flow[0];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 720));
 }
 
 #[test]
@@ -917,29 +911,224 @@ fn flow_layer_a_target_in_l_min_survives_a_restart_of_the_stm_and_of_the_esp() {
     t.flow_ml = Some(1060);
     r.command(&t);
     r.run(30_000);
-    assert_eq!(r.stm().lines_of("svmov")[1..], ["svmov 0 0 899 30"]);
+    assert_eq!(r.stm().lines_of("svmov"), ["svmov 0 0 434 30"]);
     let stored = *r.port().targets.last().expect("stored");
     assert_eq!((stored.pos[0], stored.flow_ml[0]), (37, Some(1060)));
     // The STM restarts: the flow is positioned again, not its whole %.
     let now = r.now;
     r.stm_mut().reset(u64::from(now));
     r.run(60_000);
-    let svmov = r.stm().lines_of("svmov");
-    assert_eq!(svmov[svmov.len() - 1], "svmov 0 0 899 30");
+    assert_eq!(r.stm().lines_of("svmov")[1..], ["svmov 0 0 434 30"]);
     assert_eq!(r.port().last.valves[0].flow_target(), Some(1060));
-    // The ESP restarts.
+    assert_eq!(r.port().last.flow[0].counts, 899);
+    // The ESP restarts while the STM keeps the valve: it is held where its target lies,
+    // without a request.
     let mut r = Rig::new(3, 0x001);
     r.stm_mut().version = String::from("2.2.8-revamped_C2 1712345678 ");
+    r.stm_mut().target[0] = 15;
+    r.stm_mut().svc_hold[0] = true;
+    r.stm_mut().keep[0] = true;
+    r.stm_mut().last_move[0] = (0, 434, 434, 1);
     r.start_with(&stored, RestoreSource::Rtc, None);
     r.s.apply_flow_config(&flow_configs(0, true));
     r.run(40_000);
     let v = r.port().last.valves[0];
     assert_eq!((v.desired, v.flow_target()), (37, Some(1060)));
     assert_eq!(v.source, TargetSource::Restored);
+    assert_eq!(r.count("svmov"), 0);
+    assert_eq!(r.count("stgtp"), 0);
+    assert_eq!(r.count("skeep"), 0);
+    let f = r.port().last.flow[0];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 899));
+    assert!(r.stm().keep[0]);
+}
+
+#[test]
+fn flow_layer_an_stm_without_positions_gets_no_target_and_no_move_only_the_keep() {
+    // The STM restarts cold while the ESP runs on: it has no position of the valve, and a target
+    // request would make it run the valve to an end stop. The layer asks for none: the valve
+    // stands where the layer counted it, and the keep is all that goes out.
+    let mut r = flow_rig();
+    let mut t = r.target(0, 0, TargetSource::Web);
+    t.flow_ml = Some(1060);
+    r.command(&t);
+    r.run(30_000);
+    assert_eq!(r.port().last.flow[0].counts, 899);
+    let stored = *r.port().targets.last().expect("stored");
+    let (stgtp, svmov, skeep) = (r.count("stgtp"), r.count("svmov"), r.count("skeep"));
+    let now = r.now;
+    r.stm_mut().reset(u64::from(now));
+    r.stm_mut().needs_ref[0] = true;
+    // (it has no record of a move either)
+    r.stm_mut().last_move[0] = (0, 0, 0, 0);
+    r.run(60_000);
+    assert!(r.port().has(EventCode::StmRebootDetected));
+    assert_eq!(r.count("stgtp"), stgtp);
+    assert_eq!(r.count("svmov"), svmov);
+    assert_eq!(r.count("skeep"), skeep + 1);
+    assert_eq!(r.stm().references, 0);
+    assert!(r.stm().keep[0]);
+    // the target of the new STM session is another one, and stays
+    assert_eq!(r.stm().target[0], 50);
+    let f = r.port().last.flow[0];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 899));
+    assert!(!r.port().has(EventCode::FlowPositionFailed));
+    // A new target is one move from there.
+    r.now = r.now.wrapping_add(300_000);
+    t.flow_ml = Some(1000);
+    r.command(&t);
+    r.run(10_000);
+    assert_eq!(r.stm().lines_of("svmov")[svmov..], ["svmov 0 1 41 34"]);
+    assert_eq!(r.stm().references, 0);
+
+    // The STM and the ESP both restart (a power loss): the target is back from storage, the STM
+    // has no position. Again no target and no move: the keep alone.
+    let mut r = Rig::new(3, 0x001);
+    r.stm_mut().version = String::from("2.2.8-revamped_C2 1712345678 ");
+    r.stm_mut().target[0] = 0;
+    r.stm_mut().needs_ref[0] = true;
+    r.stm_mut().last_move[0] = (0, 0, 0, 0);
+    r.start_with(&stored, RestoreSource::Rtc, None);
+    r.s.apply_flow_config(&flow_configs(0, true));
+    r.run(40_000);
+    assert_eq!(r.count("stgtp"), 0);
+    assert_eq!(r.count("svmov"), 0);
+    assert_eq!(r.stm().lines_of("skeep"), ["skeep 0 1"]);
+    assert_eq!(r.stm().references, 0);
+    let f = r.port().last.flow[0];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 899));
+}
+
+/// Valves 0 and 1 as 2.2.15 ran them: the open reference with a lift of 100 above a floor of 664,
+/// a stroke of 4766 and a curve of 24 points, without flow up to 897 pulses (0.5 l/min) and then
+/// 0.1 l/min every 15 pulses up to 2.7 l/min at 1227.
+fn configs_of_2_2_15() -> [FlowConfig; 12] {
+    use crate::flow_layer::{validate_flow_config, RefSide};
+    let mut all = [FlowConfig::DEFAULT; 12];
+    for c in &mut all[..2] {
+        c.enabled = true;
+        c.qmax_ml = 2700;
+        c.ref_side = RefSide::Open;
+        c.stroke_counts = 4766;
+        c.lift_counts = 100;
+        c.floor_counts = 664;
+        c.count = 24;
+        for (p, k) in c.points[1..24].iter_mut().zip(0u16..) {
+            *p = FlowPoint {
+                counts: 897 + 15 * k,
+                flow_ml: 500 + 100 * k,
+            };
+        }
+        assert_eq!(validate_flow_config(c), Ok(()));
+    }
+    all
+}
+
+#[test]
+fn flow_layer_the_update_from_2_2_15_moves_no_valve_and_takes_each_where_it_stands() {
+    // The ESP restarts with the new firmware; the STM runs on and keeps both valves as 2.2.15
+    // left them. Valve 0 was closed: 2.2.15 drove it to the closed end stop. Valve 1 serves
+    // 0.5 l/min: its positioning ended with the lift, an opening move of 100 pulses.
+    let cfgs = configs_of_2_2_15();
+    let mut stored = PersistedTargets::default();
+    for (v, (pct, ml)) in [(0, 0), (19, 500)].into_iter().enumerate() {
+        stored.valid[v] = true;
+        stored.pos[v] = pct;
+        stored.flow_ml[v] = Some(ml);
+        stored.source[v] = TargetSource::Mqtt;
+    }
+    let mut r = Rig::new(3, 0x003);
+    r.stm_mut().version = String::from("2.2.9-revamped_C2 1712345678 ");
+    for v in 0..2 {
+        r.stm_mut().target[v] = 15;
+        r.stm_mut().svc_hold[v] = true;
+        r.stm_mut().keep[v] = true;
+    }
+    r.stm_mut().pos[..2].copy_from_slice(&[0, 19]);
+    r.stm_mut().last_move[0] = (1, 5383, 1125, 2);
+    r.stm_mut().last_move[1] = (0, 100, 100, 1);
+    r.start_with(&stored, RestoreSource::Rtc, None);
+    r.s.apply_flow_config(&cfgs);
+    r.run(40_000);
+    // No request at all: the closed valve stands at 0, the other at the position of its target.
     assert_eq!(
-        r.stm().lines_of("svmov"),
-        ["svmov 0 1 3350 34", "svmov 0 0 899 30"]
+        (r.count("stgtp"), r.count("svmov"), r.count("skeep")),
+        (0, 0, 0)
     );
+    let f = r.port().last.flow;
+    assert_eq!(
+        (f[0].state, f[0].known, f[0].counts),
+        (FlowState::Held, true, 0)
+    );
+    assert_eq!(
+        (f[1].state, f[1].known, f[1].counts),
+        (FlowState::Held, true, 897)
+    );
+    assert!(!r.port().has(EventCode::FlowPositionFailed));
+    assert!(!r.port().has(EventCode::FlowHoldLost));
+    // Nor does anything go out later (past the longest wait of the layer, 10 min).
+    r.run(900_000);
+    assert_eq!(
+        (r.count("stgtp"), r.count("svmov"), r.count("skeep")),
+        (0, 0, 0)
+    );
+    // 0.5 l/min on the closed valve: one opening move from the end stop it stands at.
+    let mut t = r.target(0, 0, TargetSource::Mqtt);
+    t.flow_ml = Some(500);
+    r.command(&t);
+    r.run(30_000);
+    assert_eq!(r.stm().lines_of("svmov"), ["svmov 0 0 897 30"]);
+    assert_eq!(r.stm().lines_of("skeep"), ["skeep 0 1"]);
+    let f = r.port().last.flow[0];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 897));
+    // 0 on the other: one closing move to its park position, 75 pulses below the floor.
+    let mut t = r.target(1, 0, TargetSource::Mqtt);
+    t.flow_ml = Some(0);
+    r.command(&t);
+    r.run(30_000);
+    assert_eq!(r.stm().lines_of("svmov")[1..], ["svmov 1 1 308 34"]);
+    assert_eq!(r.stm().lines_of("skeep")[1..], ["skeep 1 1"]);
+    let f = r.port().last.flow[1];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 589));
+    assert_eq!(r.count("stgtp"), 0);
+    assert_eq!(r.stm().references, 0);
+    assert!(!r.port().has(EventCode::FlowPositionFailed));
+}
+
+#[test]
+fn flow_layer_a_reading_of_the_camera_makes_a_step_once_the_regulator_is_on() {
+    use crate::flow_reg::{Reading, RegParams};
+    let mut r = flow_rig();
+    let mut t = r.target(0, 0, TargetSource::Web);
+    t.flow_ml = Some(1800);
+    r.command(&t);
+    r.run(30_000);
+    // 1.8 l/min lie at 1034 pulses.
+    assert_eq!(r.stm().lines_of("svmov"), ["svmov 0 0 569 30"]);
+    assert_eq!(r.port().last.flow[0].state, FlowState::Held);
+    assert_eq!(r.port().last.flow[0].reading, None);
+    // The regulator is off: a reading shows, and moves nothing.
+    r.run(60_000);
+    let now = r.now;
+    r.s.flow_reading(0, Reading::Flow(1400), now);
+    r.run(5_000);
+    assert_eq!(r.port().last.flow[0].reading, Some(Reading::Flow(1400)));
+    assert_eq!(r.count("svmov"), 1);
+    // On: the next reading makes a step. 1.4 l/min lie 73 pulses below 1.8, 60 % of them.
+    r.s.apply_flow_reg(&RegParams {
+        enabled: true,
+        ..RegParams::DEFAULT
+    });
+    let now = r.now;
+    r.s.flow_reading(0, Reading::Flow(1400), now);
+    r.run(10_000);
+    assert_eq!(r.stm().lines_of("svmov")[1..], ["svmov 0 0 43 30"]);
+    let f = r.port().last.flow[0];
+    assert_eq!((f.state, f.counts), (FlowState::Held, 1077));
+    // A valve out of range: nothing.
+    r.s.flow_reading(12, Reading::Over, now);
+    r.run(5_000);
+    assert_eq!(r.count("svmov"), 2);
 }
 
 #[test]
@@ -1038,18 +1227,22 @@ fn flow_layer_disabled_releases_the_keep_and_the_desired_target_is_pushed_again(
     let v = r.port().last.valves[0];
     assert_eq!(
         (v.desired, v.position, v.sync),
-        (37, 40, TargetSync::Synced)
+        (37, 37, TargetSync::Synced)
     );
     assert_eq!(r.port().last.flow[0].state, FlowState::Off);
     assert_eq!(r.s.model().flow_mask(), 0);
-    // Enabled again: the fallback target first, then the moves.
+    // Enabled again: the fallback target first, then the move (one pulse more than the last
+    // one of the same length, so its record differs).
     r.s.apply_flow_config(&flow_configs(0, true));
     r.run(30_000);
     assert_eq!(
         r.stm().lines_of("stgtp"),
         ["stgtp 0 15", "stgtp 0 37", "stgtp 0 15"]
     );
-    assert_eq!(r.count("svmov"), 4);
+    assert_eq!(
+        r.stm().lines_of("svmov"),
+        ["svmov 0 0 423 30", "svmov 0 0 424 30"]
+    );
     assert_eq!(r.port().last.flow[0].state, FlowState::Held);
 }
 
@@ -1089,18 +1282,23 @@ fn flow_layer_a_lost_keep_repositions_a_rejected_move_fails_the_positioning() {
     r.command(&t);
     r.run(30_000);
     assert_eq!(r.port().last.flow[0].state, FlowState::Held);
-    // Another client's stgtp on the STM: the keep is gone, the layer positions the valve
-    // again (its fallback target first: the STM target is not it).
+    // Another client's stgtp on the STM: the keep is gone and the STM drives the valve to that
+    // target; the layer positions the valve again (its fallback target first: the STM target
+    // is not it).
     r.stm_mut().target[0] = 60;
+    r.stm_mut().pos[0] = 60;
     r.stm_mut().keep[0] = false;
     r.stm_mut().svc_hold[0] = false;
     r.run(30_000);
     assert_eq!(r.port().with_code(EventCode::FlowHoldLost).len(), 1);
     assert_eq!(r.stm().lines_of("stgtp"), ["stgtp 0 15", "stgtp 0 15"]);
-    assert_eq!(r.count("svmov"), 4);
+    assert_eq!(
+        r.stm().lines_of("svmov"),
+        ["svmov 0 0 423 30", "svmov 0 0 424 30"]
+    );
     assert_eq!(r.port().last.flow[0].state, FlowState::Held);
     // The STM refuses the next move (err 1): the positioning fails, event 417, the state
-    // failed, the position unknown.
+    // failed; the valve stands where it stood.
     r.stm_mut()
         .set_answer("svmov", |line, _| format!("svmov {} err 1", &line[6..7]));
     let t = r.target(0, 100, TargetSource::Web);
@@ -1109,12 +1307,12 @@ fn flow_layer_a_lost_keep_repositions_a_rejected_move_fails_the_positioning() {
     r.run(10_000);
     let failed = r.port().with_code(EventCode::FlowPositionFailed);
     assert_eq!(failed.len(), 1);
-    assert_eq!((failed[0].valve, failed[0].arg1, failed[0].arg2), (0, 2, 1));
+    assert_eq!((failed[0].valve, failed[0].arg1, failed[0].arg2), (0, 5, 1));
     assert_eq!(&failed[0].text[..], b"rejected");
     let f = r.port().last.flow[0];
     assert_eq!(f.state, FlowState::Failed);
-    assert!(!f.known);
-    assert_eq!(r.port().last.valves[0].position, 0);
+    assert_eq!((f.known, f.counts), (true, 889));
+    assert_eq!(r.port().last.valves[0].position, 37);
     assert_eq!(r.port().last.valves[0].desired, 100);
     // It reaches MQTT through the health of the valve: the problem topic, the on-change key.
     assert_eq!(

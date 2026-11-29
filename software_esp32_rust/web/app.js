@@ -586,7 +586,7 @@ const HEALTH = { blocked: ["blocked", "err", STATE_TIP.blocked], failed: ["faile
     "reason. Calibrate tries again."],
   strokeShort: ["stroke close to minCounts: calibration may fail", "warn", "The shorter calibration stroke is under " +
     "1.2 × minCounts. A calibration whose strokes stay under minCounts marks the valve blocked."] };
-// The flow layer's states that need a look; "held" shows as a flow, "off" as a valve without one.
+// The flow layer's states that need a look; "held" needs none, "off" is a valve without the layer.
 const FLOW_CHIP = { positioning: ["positioning", "info", "The flow layer is moving the valve to its position."],
   unknown: ["position unknown", "warn", "The flow layer holds no position, after a restart or a lost hold: it positions the valve once the valve is free."],
   failed: ["positioning failed", "err", "The last positioning failed. The layer tries again after 5, 10, 20 min, then every 60 min, or at once with a new target."],
@@ -595,6 +595,18 @@ const STOP_TXT = { none: "–", target: "target reached", endstop: "end stop", e
   timeout: "timeout", undercurrent: "no motor current", safety_overcurrent: "over-current limit", aborted: "aborted" };
 const SYNC_TXT = { pending: "target pending", await_ack: "sending target", await_verify: "verifying target",
   failed: "target not confirmed" };
+
+// What the camera reads on the rotameter of a loop, from the flow block of its valve: l/min, "over"
+// while the float stands past the scale ("over":true takes the place of "lpm"), or null without a
+// reading. The controller measures no flow itself, and the curve of a valve is no measurement.
+function camRead(f) {
+  if (!f) return null;
+  if (f.over) return "over";
+  return f.lpm == null ? null : f.lpm;
+}
+const CAM_TIP = { num: "What the camera reads on the rotameter of this loop.",
+  over: "The float stands past the scale of the rotameter: the flow is above what it can show.",
+  none: "No reading of a camera on the rotameter of this loop: none is set up, or its last reading is too old or holds no number." };
 
 function valveLabel(i) {
   const v = V[i - 1];
@@ -662,7 +674,7 @@ function buildRow(i) {
   c.warn = h("span", { class: "chip", hidden: true, tabindex: 0 });
   // The column heads are hidden from a screen reader: each cell names its column.
   const named = (label) => ({ role: "group", "aria-label": label });
-  c.lpm = h("span", { class: "big num", ...named("Flow") });
+  c.lpm = h("span", { class: "big num", tabindex: 0, ...named("Flow") });
   c.tgt = h("span", { class: "small muted num", tabindex: 0, ...named("Target") });
   c.pos = h("span", { class: "num", ...named("Position") });
   c.bar = h("i");
@@ -746,7 +758,10 @@ function updateRow(c, v) {
   const chip = f && f.enabled ? FLOW_CHIP[f.state] : undefined;
   c.flowSt.hidden = !chip;
   if (chip) { setChip(c.flowSt, chip[0], chip[1]); setTip(c.flowSt, chip[2]); }
-  setText(c.lpm, c.flow ? fmt(f.lpm, 1, "l/min") : "–");
+  // the big number is the reading of the camera, with or without the layer
+  const read = camRead(f);
+  setText(c.lpm, read === "over" ? "> scale" : fmt(read, 1, "l/min"));
+  setTip(c.lpm, read === "over" ? CAM_TIP.over : isNum(read) ? CAM_TIP.num : CAM_TIP.none);
   // the layer reports 0 % while it holds no position
   const at = c.flow && !isNum(f.counts) ? null : pos;
   setText(c.pos, at === null ? "–" : at + " %");
@@ -889,25 +904,28 @@ function loadFlow(c) {
   }).catch(console.warn);  // the next valve still gets its turn
 }
 
-// The curve in the corrected pulses of a held position: gain x counts + offset.
+// The curve in the corrected pulses of a held position: gain x counts + offset. A dashed line marks
+// the held position; the dot on it is what the camera reads there, while it reads a number.
 function curveChart(cf, f) {
   const pts = cf.points.map((p) => [Math.round(cf.offset + cf.gain * p[0]), p[1]]);
   const end = pts[pts.length - 1], at = isNum(f.counts) ? f.counts : null;
-  const q = isNum(f.lpm) ? f.lpm : 0;
-  const { svg, X, Y } = plot(Math.max(end[0] * 1.05, at || 0), Math.max(end[1], q, 0.1), "pulses", "l/min",
+  const read = camRead(f), q = isNum(read) ? read : null;
+  const { svg, X, Y, T } = plot(Math.max(end[0] * 1.05, at || 0), Math.max(end[1], q || 0, 0.1), "pulses", "l/min",
     "Flow curve of " + pts.length + " points up to " + end[1] + " l/min at " + end[0] + " pulses" +
-    (at === null ? "" : "; held at " + at + " pulses"));
+    (at === null ? "" : "; held at " + at + " pulses" + (q === null ? "" : ", where the camera reads " + q + " l/min")));
   svg.append(s("path", { class: "ln", d: pts.map((p, k) => (k ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1)).join("") }));
   for (const p of pts) svg.append(s("circle", { class: "pt", r: 3, cx: X(p[0]), cy: Y(p[1]) }));
   if (at !== null) {
-    svg.append(s("line", { class: "ref", x1: X(at), x2: X(at), y1: Y(0), y2: Y(q) }), s("circle", { class: "dot", r: 5, cx: X(at), cy: Y(q) }));
+    svg.append(s("line", { class: "ref", x1: X(at), x2: X(at), y1: Y(0), y2: T }));
+    if (q !== null) svg.append(s("circle", { class: "dot", r: 5, cx: X(at), cy: Y(q) }));
   }
   return svg;
 }
 
 function renderCurve(c) {
   const cf = c.doc && c.doc.config, v = V[c.i - 1], f = (v && v.flow) || {};
-  const key = [c.docErr, f.counts, f.lpm, !!cf].join();
+  const read = camRead(f);
+  const key = [c.docErr, f.counts, read, !!cf].join();
   if (c.ck === key) return;
   c.ck = key;
   const box = c.curve, table = box.querySelector("details");
@@ -919,12 +937,13 @@ function renderCurve(c) {
   const dl = h("dl", { class: "info" });
   infoList(dl, [
     ["Layer", cf.enabled ? "on" : "off"],
-    ["Held", isNum(f.counts) ? f.counts + " pulses, " + fmt(f.lpm, 3, "l/min") : "no position"],
-    ["Stroke", fmt(cf.strokeCounts, 0, "pulses") + ", reference " + cf.refSide + " end stop"],
+    ["Held", isNum(f.counts) ? f.counts + " pulses" : "no position"],
+    ["Camera", read === "over" ? "float past the scale" : isNum(read) ? fmt(read, 3, "l/min") : "no reading"],
+    ["Stroke", fmt(cf.strokeCounts, 0, "pulses")],
     ["Flow limit", fmt(cf.qmax, 3, "l/min") + ", dead band " + fmt(cf.deadbandLpm, 3, "l/min")],
-    ["End-stop current", "open " + fmt(cf.openmA, 0, "mA") + ", close " + fmt(cf.refmA, 0, "mA") + (cf.preClose ? ", warm-up close" : "")],
+    ["Current limit", "opening " + fmt(cf.openmA, 0, "mA") + ", closing " + fmt(cf.refmA, 0, "mA")],
     ["Fallback", cf.fallbackPct + " % of the STM scale, at least " + cf.minIntervalS + " s between positionings"],
-    ["Correction", "offset " + cf.offset + ", gain " + cf.gain + ", refDelta " + (isNum(c.doc.refDelta) ? c.doc.refDelta : "–")],
+    ["Correction", "offset " + cf.offset + ", gain " + cf.gain],
   ]);
   box.append(curveChart(cf, f), dl, h("details", { open: !!table && table.open }, h("summary", { class: "small", text: pts.length + " points as a table" }),
     dataTable(["Pulses", "l/min"], pts.map((p) => [p[0], p[1].toFixed(3)]))));
@@ -1205,7 +1224,7 @@ function storedCurves() {
     const end = pts[pts.length - 1], label = "#" + (n + 1) + " " + (v.name || "");
     data.push(!cf ? [label, "not read"] : !pts.length ? [label, "no curve"] :
       [label, cf.enabled ? "on" : "off", pts.length, pts[0][0] + " to " + end[0], fmt(pts[0][1], 1) + " to " + fmt(end[1], 1),
-        cf.strokeCounts, cf.refSide, fmt(c.doc.refDelta)]);
+        cf.strokeCounts]);
   });
   const read = h("button", { type: "button", disabled: readingCurves, onclick: async () => {
     readingCurves = true;
@@ -1216,7 +1235,7 @@ function storedCurves() {
     renderStored();
   } }, "Read all curves");
   return panel("Flow curves", "In the ESP flash (NVS key flow), one set per valve. The STM holds no curve: it gets moves in pulses. A row under Valves shows the chart.",
-    dataTable(["Valve", "Layer", "Points", "Pulses", "l/min", "Stroke", "Reference", "refDelta"], data), h("div", { class: "row", style: "margin-top:8px" }, read));
+    dataTable(["Valve", "Layer", "Points", "Pulses", "l/min", "Stroke"], data), h("div", { class: "row", style: "margin-top:8px" }, read));
 }
 
 function storedValves() {

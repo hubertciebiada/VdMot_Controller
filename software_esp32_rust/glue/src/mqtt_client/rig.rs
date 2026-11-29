@@ -144,6 +144,9 @@ pub(super) struct HostState {
     pub ha_layout: u8,
     pub ha_layout_sets: Vec<u8>,
     pub config_reads: u32,
+    /// the topics of the camera readings (C++ none: Rust 2.2.16) and their revision
+    pub cameras: Box<CameraTopics>,
+    pub camera_revision: u32,
 }
 
 #[derive(Clone)]
@@ -177,6 +180,8 @@ impl FakeHost {
             ha_layout: 0,
             ha_layout_sets: Vec::new(),
             config_reads: 0,
+            cameras: Box::default(),
+            camera_revision: 0,
         })))
     }
 
@@ -248,6 +253,12 @@ impl MqttHost for FakeHost {
         let mut s = self.state();
         s.config_reads += 1;
         f(&s.cfg);
+    }
+    fn camera_revision(&self) -> u32 {
+        self.state().camera_revision
+    }
+    fn with_camera_topics(&self, f: &mut dyn FnMut(&CameraTopics)) {
+        f(&self.state().cameras);
     }
     fn fs_ready(&self) -> bool {
         self.state().fs_ready
@@ -444,6 +455,22 @@ impl Rig {
     /// [`new_revision`](Self::new_revision) or at `begin`.
     pub fn cfg(&self, f: impl FnOnce(&mut Config)) {
         f(&mut self.host.state().cfg);
+    }
+
+    /// The camera of valve `valve` (0-based) publishes on `topic` from now on (empty: none): a
+    /// new revision of the camera topics.
+    pub fn camera(&self, valve: u8, topic: &str) {
+        let mut h = self.host.state();
+        assert!(h.cameras.set(valve, topic.as_bytes()));
+        h.camera_revision += 1;
+    }
+
+    /// What the stm thread takes now: the readings of the cameras since its last call.
+    pub fn readings(&self) -> Vec<(u8, Reading)> {
+        let mut out = Vec::new();
+        self.shared
+            .take_flow_readings(&mut |valve, r| out.push((valve, r)));
+        out
     }
 
     /// C++ `++sib::storage().revision`.

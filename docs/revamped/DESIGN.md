@@ -459,7 +459,10 @@ The flow band of a floor-heating loop can lie in a few hundred motor pulses
 above the closed end stop, a small part of the stroke, so a stroke target
 (`stgtp`, 1 % is dozens of pulses) is too coarse to set a flow. The flow
 layer (`core/src/flow_layer.rs`, owned by `StmSession`) positions a valve with
-a measured curve itself (API.md "Flow layer"):
+a measured curve itself (API.md "Flow layer"). Since Rust 2.2.16 it makes no
+move to an end stop: every move is a number of pulses from where the valve is
+believed to stand, and the flow regulator (`core/src/flow_reg.rs`) corrects the
+position on what a camera reads on the rotameter of the loop.
 
 - The external target of the valve stays the desired target of `ValveModel`
   (persisted, restored, shown as `target`): a % of `strokeCounts`, 0 closed, 100
@@ -472,85 +475,128 @@ a measured curve itself (API.md "Flow layer"):
   `fallbackPct`, sent once when the layer is enabled, after an STM reboot and
   when it differs at the start of a positioning) and no STM target is adopted
   as desired. A valve that leaves the mask goes Pending with a forced push.
-- Positioning, variant P1 of the plan: service moves (`svmov`, tag of the
-  layer on the link, Priority User, one request in flight over all valves)
-  from a reference end stop, then `skeep idx 1`; the STM keeps the position
-  until the next `stgtp`, `staop`, `staln`, `stdet`, calibration, a refused
-  service move, an expired lease or `skeep idx 0`. The end of a move is the
-  STM's last-move record with the move's direction and pulses, read after the
-  `move_seq` of the valve changed; a move to the end stop that would equal
-  the last record asks one pulse more (less at 10000), so its record always
-  differs. A move without a record within 120 s, a stop other than the end
-  stop (reference) or the target/end stop (final), a rejected request, no
-  reply and a 101st `err 2` fail the positioning (event 417, state `failed`).
-  A retry goes through the end stop again, so it waits: 5, 10, 20 min, then
-  every 60 min (`FAILED_RETRY_MS`). The count of the failures is in RAM. A new
-  target goes out at once and starts the waits again, as do a success, a
-  `/flow/counts` request, a changed curve and a new STM session. Each later
-  step (the
-  warm-up moves, the final move, the keep) needs the valve where the last move
-  of the sequence left it: the `move_seq` of that record and the `svcHold`
-  flag. A kept valve shows `svcHold` and `svcKeep` both, as the hold counts down
-  only without the keep; the keep alone means the hold ran out before `skeep`
-  arrived, and the STM may drive the valve then. Otherwise (a calibration after `err 3`, the lease failsafe, a hold
-  that ran out during `err 2` retries, another move) and after a link loss the
-  sequence starts again with a close of the whole stroke to the reference end
-  stop. A request of the layer whose result has not come within 30 s
+- Requests: `FlowLayer::next` hands out one request at a time over all valves
+  (`stgtp` of the fallback target, `svmov`, `skeep`; tag of the layer on the
+  link, Priority User). The STM keeps the position after `skeep idx 1` until
+  the next `stgtp`, `staop`, `staln`, `stdet`, calibration, a refused service
+  move, an expired lease or `skeep idx 0`. The end of a move is the STM's
+  last-move record with the move's direction and pulses, read after the
+  `move_seq` of the valve changed; a move that would equal the last record asks
+  one pulse more (less at 10000, `distinct()`), so its record always differs. A
+  request of the layer whose result has not come within 30 s
   (`FLOW_REQ_TIMEOUT_MS`: another `stgtp` of the valve took the place of its
   fallback target in the link queue, the queue was cleared) counts as not
   queued, so it cannot stall the other valves.
-- One move (Rust 2.2.11): from `Phase::Held` a new target below the open end
-  stop, neither it nor the held position closed, starts the sequence at the
-  final step with `from_held` set and `step_seq` the `move_seq` of the hold, as
-  long as `begin_sequence` sends no `stgtp` (it would end the hold). The pulses
-  are the difference through `distinct()`, the held position `from_held` plus or
-  minus the counted pulses, within 0..10000. An end stop on the way is
-  `rereference` in the same sequence, another stop fails at step 5. Such a move
-  logs no event 416: a target can come every minute and the ring holds 32.
-  `direct_seq` gives none for a valve with `liftCounts` above 0.
-- R2 (Rust 2.2.14), `FlowConfig::lifts()`: `liftCounts` above 0, which
-  `validate_flow_config` allows with the open reference and a `floorCounts`
-  above 0 only (`liftCounts` 0 or 60..1000, `floorCounts` below
-  `strokeCounts`). The final closing move from the open end stop stops
-  `Sequence::lift` pulses below the target, `lift_of()` = min(`liftCounts`,
-  target - `floorCounts`), fixed when the move goes out; a new step `Step::Lift`
-  (7, in `after_move`) opens those pulses at `openmA` (`distinct()`), and
-  `held_counts` becomes the position after the close plus the counted pulses of
-  the lift. `finish_move` keeps the record of the closing move (`last_ms`,
-  `last_peak`): its peak shows a sticky valve. With a lift of 0 (a
-  `/flow/counts` at or below the floor) the step is left out. A closing move
-  (step 5) or a lift that ends at an end stop is `rereference` once per
-  positioning (`r2_rereferenced`); the second time it fails with arg2
-  `R2_END_STOP_AGAIN` (-3); another stop fails at once. Such a positioning keeps
-  the `ref_delta` of its first move to the open end stop (none when it started
-  from no held position), and `held` shows that, not the one of an earlier
-  positioning. `floor_clamp()` raises
-  the position of a flow or % target (in `flow_counts()`, so in `flow_target()`
-  with `clipped`, and in `desired_counts()`) to `floorCounts` + `LIFT_MIN` (60);
-  `begin_exact()` (`/flow/counts`) does not. `standing_target()`: a held valve
-  with no `stgtp` due serves a new target at most `LIFT_SAME_COUNTS` (2) from
-  its `target_counts` where it stands, and `target_counts` stays (R1: a target
-  at the held pulses). `liftCounts` and `floorCounts` are in `curve_key()`, so a
-  change positions the valve again.
-- `tick` once per second: the records, the timeouts, the end of a calibration
-  a refused move waits for, and a held valve whose `svcKeep` flag is gone (a
-  poll after the keep) or whose `move_seq` moved -> `unknown`, event 418. A
+- The believed position (Rust 2.2.16; `FlowValve::est`, `est_valid`, `est_seq`):
+  pulses above the closed end stop, counted on with the counted pulses of every
+  record (`moved()`), whatever stopped the move; a closing move that ended at
+  the end stop is 0. `locate()` brings it up to date before every move and
+  step, by the first rule that fits: (1) `est_valid` and the STM holds the
+  valve (`svcHold`), keeps it (`svcKeep`) or has no position of it (`needsRef`:
+  the STM moves no such valve): it stands, and a record of another `move_seq`
+  is counted on; (2) the STM holds it and its last move closed to the end stop:
+  0; (3) the STM keeps it or has no position of it, and `FlowLayer::left` holds
+  its target: `left_counts()`, where `open_loop()` left it for that target;
+  (4) the STM has no position of it, or is still to drive it to its own target
+  (no hold, `drive` != `position`): not located; (5) `stm_counts()`: the STM's
+  % times `open_count / 100`, the pulses the STM itself makes per % (without a
+  learned stroke that % of `strokeCounts`). The STM's % does not follow service
+  moves shorter than one of its percents, so rule 5 is right only where the STM
+  drove the valve itself, and rule 4 waits for that. `left` is the desired
+  target of each valve with the source Restored at the first pass of the layer
+  after the start of the ESP, before a command can replace it: the target the
+  valve was left at. It ends when the valve is located, and with a calibration,
+  which also ends `est_valid`. `forget_stm()` (a new STM session) keeps `est`:
+  a restart of the STM moves no valve. After it nothing is done on a valve
+  before its next poll (`repoll`): the read-back of the STM's target (`gtgtp`)
+  can come before the flags of the new session. Rule 3 is right for a valve
+  that an `open_loop()` move left: the steps of the regulator since are not in
+  the stored target. The count has its 0 at the closed end stop (rules 2 and
+  5, `moved()`); a curve that ran with the open reference up to 2.2.15 has it
+  at the open end stop minus `strokeCounts`, and the two differ by the opening
+  stroke minus `strokeCounts` (API.md "The scale of the count").
+- A positioning (`Sequence`): `Step::Fallback` (1) when `fallback_due()`: the
+  STM's target is not `fallbackPct` and the STM has a position of the valve. A
+  valve without one gets no `stgtp`: the STM would run it to an end stop first.
+  Then `Step::Final` (5), the
+  move of the pulses between `est` and `target_counts`, opening at `openmA`,
+  closing at `refmA`, and `Step::Keep` (6). After the `stgtp` was acknowledged
+  nothing is done on the valve until it was polled after that (`acked_ms`),
+  and `locate()` fails until the STM stands at its target: `Await::Position`,
+  at most `STM_SETTLE_MS` (10 min; the STM moves one valve at a time). After
+  that time a valve with a position is taken where the STM says it stands. One
+  of which neither the STM nor the layer has a position fails with arg2 -3
+  then, and each retry waits again: a calibration of the valve gives the STM a
+  position. A positioning `by_curve` works its goal out
+  when the move goes out (`open_loop()`: the position of the desired target,
+  the park position for a closed one, `playCounts` allowed for a closing move
+  and for a valve whose last move closed); one with a fixed goal (a
+  `/flow/counts` request, a step of the regulator) keeps `target_counts`.
+  After a new STM session or an assembly nothing starts before the read-back
+  of the STM's target (`stm_target_known`), so a `stgtp` the STM does not need
+  is not sent. Steps 2..4 and 7 of the versions up to 2.2.15 (the move to the
+  end stop, the warm-up moves, the lift) no longer exist.
+- The end of a move (`move_done()`). The pulses were made: the keep. A closing
+  move met the closed end stop: `est` is 0; a goal by the curve is worked out
+  again, a fixed goal at or below the park position becomes 0 (the valve
+  stays), a step of the regulator above it opens to the goal plus `playCounts`
+  (the closing move allowed for the play, an opening one does not), a counts
+  request opens to its goal. An opening move to a goal at or above
+  `strokeCounts` met its end stop: arrived. Any other stop, a move without a
+  record within 120 s (-2), a rejected request, no reply (-1) and a 101st
+  `err 2` fail the positioning (event 417, state `failed`), and `est` stays
+  where the pulses left the valve, so the retry goes the rest of the way.
+  Retries: 5, 10, 20 min, then every 60 min (`FAILED_RETRY_MS`), the count in
+  RAM. A new target goes out at once and starts the waits again, as do a
+  success, a `/flow/counts` request, a changed curve and a new STM session.
+- Adoption: with no `stgtp` due, the STM keeping the valve and the goal equal
+  to the located position, `go()` sets `Phase::Held` without a request. After
+  a restart of the ESP every kept valve is held again without a move.
+- The regulator (`flow_reg::regulate()`, called through `control()`). The layer
+  keeps the last reading of each loop (`set_reading()`, dropped after
+  `staleS`); the stm thread feeds it the readings the MQTT task took off the
+  camera topics (`StmLinkHost::take_flow_readings`). A held valve at the target
+  it serves makes one step per reading that came at least `settleS` after
+  `Phase::Held::at_ms` (`regulate_held()`); a new target above 0 of a held
+  valve whose loop shows a flow starts from the reading as well
+  (`RegState::new_target`: the whole way by the curve). The step is the pulses
+  of the curve between the flow that was read and the target, so it does not
+  depend on `est`. `est` bounds it (the top of the band, the closed end stop)
+  and is corrected by a reading that contradicts it: past the scale it is at
+  least the position of `qmax`, without a flow while water runs through the
+  manifold at most the seat. `water()` gives `supply` (a loop shows a flow) and
+  `probe` (without one, the first valve with a target above 0 whose loop reads
+  0). A step is a positioning with a fixed goal and without event 416. A valve
+  at a target in % and one a counts request placed (`manual`) are not
+  regulated.
+- `tick` once per second: readings older than `staleS`, the records, the
+  timeouts, the end of a calibration a refused move waits for, and a held valve
+  whose `svcKeep` flag is gone (a poll after the keep) or whose `move_seq`
+  moved -> `unknown`, event 418. A
   new STM session (`new_stm_session`) makes every enabled valve unknown. The
   layer runs only when the STM answers protocol 3 and `gvers` is at least
   2.2.8 (`FLOW_MIN_STM_VERSION`); otherwise `unsupported`, the mask is empty.
 - The snapshot carries `FlowView` per valve; `position` of an enabled valve
-  is the held position in % of `strokeCounts` (0 while unknown), so MQTT and Home
-  Assistant see that % without a change. The session adds `target_ml` of a target
-  in l/min to the view. With **separate** the MQTT target of such a valve is the
-  desired target. `flow_target` clips a flow to `qmax`, one above 0 below the
-  first flow above 0 of the curve to the point of that flow (Rust 2.2.15; with R2
-  its position at least to `floorCounts` + 60 after that), and `apply_flow_config`
-  works the % of a target in l/min out again for a new curve.
+  is the believed position in % of `strokeCounts` (0 while unknown), so MQTT and
+  Home Assistant see that % without a change. `reading` is the last reading of
+  the camera (`flow.lpm` and `over` of the API). The session adds `target_ml` of
+  a target in l/min to the view. With **separate** the MQTT target of such a
+  valve is the desired target. `flow_target` clips a flow to `qmax`, one above 0
+  below the first flow above 0 of the curve to the point of that flow (Rust
+  2.2.15), and `apply_flow_config` works the % of a target in l/min out again
+  for a new curve.
 - The configuration (`FlowConfig`, 12 x 152 B with up to 32 points; 12 x 88 B
   with 16 up to Rust 2.2.14) lives in NVS `flow`, `flowlift` and `flowpts`
   (section 9), loaded next to the config at boot, published with a revision
   the stm thread follows (`StmLinkHost::flow_revision`), written by
-  `POST /api/valves/{n}/flow`.
+  `POST /api/valves/{n}/flow`. `refSide`, `preClose` and `liftCounts` are still
+  validated and stored, and no longer applied (Rust 2.2.16). The settings of
+  the regulator (`RegParams`, NVS `flowreg`, `POST /api/flow/reg`) reach the
+  stm thread the same way (`flow_reg_revision`); the camera topics
+  (`CameraTopics`, 1.2 KB on the heap, NVS `flowcam`,
+  `POST /api/valves/{n}/flow/camera`) go to the MQTT task
+  (`MqttHost::camera_revision`), which subscribes to them and hands the
+  readings on through `MqttShared`.
 - Failed of the layer sets `HEALTH_FLOW_FAILED` on the published valve, which
   `valve_problem` reads; it has no name in the `health` list of `/api/valves`.
 
@@ -731,6 +777,8 @@ NVS namespace `vdmrev`:
 | `flow` | blob 1006 | Rust 2.2.8: the flow layer configuration: "VDMF", version 1, count 12, 12 x {enabled, qmax, refmA, openmA, fallbackPct, minIntervalS, deadband, offset, gain, refSide, preClose, strokeCounts, count, 16 x {counts, flow}} (LE, l/min x 1000), CRC32; every record validated; a blob that is there but cannot be read (NVS, memory, a bad blob) gives the defaults, event 124, and no save until a load read it or a factory reset erased it. Rust 2.2.14 writes the same bytes. Rust 2.2.15 writes 16 points of a curve of more than 16 (round(k x (n - 1) / 15) for k = 0..15: the first, the last and 14 evenly spaced by index), count 16, which an older version reads as that curve |
 | `flowlift` | blob 58 | Rust 2.2.14, written after `flow`: "VDML", version 1, count 12, 12 x {liftCounts, floorCounts} (LE), CRC32. When `flow` was written and `flowlift` was not, the save answers `500 nvs`, RAM keeps the old set and `flow_loaded` turns false: the next `POST /api/valves/{n}/flow` loads what NVS holds (the new set with the old pairs) before it patches, and a restart runs that too. Absent or bad: every lift and floor 0, no event. A pair the configuration of its valve does not allow (a version before 2.2.14 changed the stroke or the reference side) gives 0 and 0 for that valve. Older versions do not read it, so a downgrade keeps the rest of the flow configuration |
 | `flowpts` | blob 70 + 4 x points, <= 1606 | Rust 2.2.15, while a curve has more than 16 points: "VDMP", version 2, count 12, 12 x the CRC32 of the valve's record in `flow` as the same save writes it, 12 x the points of the valve (0: its record in `flow` holds its curve, else 17..32), the points of those valves one valve after the other, each {counts, flow} (LE), CRC32. A save writes it first, then `flow` and `flowlift`; with no curve above 16 points it writes `flow` and `flowlift` and then removes the key. So `flow` holds 16 points of a longer curve only while `flowpts` holds that curve, and without the key every record of `flow` is a whole curve. When the write of `flowpts` fails NVS holds the old set; a failed write or removal after it is handled as one of `flowlift` (`500 nvs`, `flow_loaded` false). The load after such a failure keeps the curve in RAM (the set before the save) of a valve whose record in `flow` holds its 16 points; those curves pass through a second transient block of at most 1606 B. A valve takes its curve from `flowpts` only when its record in `flow` has 16 points that are the ones 2.2.15 writes of it and the configuration allows it; else it keeps the points of `flow` (the save stopped before `flow`, or a version before 2.2.15 saved another curve there). A valve left on 16 points of `flow` that `flowpts` does not vouch for may run 16 points of a longer curve: with a bad blob (unreadable, another length, magic, version, count, a number of points other than 0 and 17..32, CRC) every valve with 16 points, with a good one each such valve but those whose record it names as holding the whole curve. Such a valve gets event 419 at the load and shows `curveCut` in `GET /api/valves/{n}/flow` until a save changes its points. A valve whose curve has exactly 16 points shows it as well after a failed removal of `flowpts` or a save of a version before 2.2.15. Older versions do not read the key: they run a longer curve with its 16 points of `flow` |
+| `flowreg` | blob 28 | Rust 2.2.16: the settings of the flow regulator: "VDMR", version 1, enabled, gainPct, a zero byte, 8 x u16 LE (dead band in ml/min, minStep, maxStep, playCounts, settleS, staleS, parkCounts, topCounts), CRC32. Absent or bad (length, magic, version, CRC, a value outside its range): the defaults, the regulator off. Older versions do not read it |
+| `flowcam` | blob 22 + the topics, <= 1162 | Rust 2.2.16: the MQTT topics of the camera readings: "VDMC", version 1, count 12, 12 x the length of the topic, the topics one after the other, CRC32. Absent or bad: no topic. A save writes the whole table, so while a blob is there that could not be read (NVS not open, no memory for its transient block) `POST /api/valves/{n}/flow/camera` tries the load again and answers `500 nvs` when that fails too. Older versions do not read it |
 | `flowx` | blob 21 | Rust 2.2.10 only: the drift of the valves. Nothing reads it since 2.2.11, and it stays until a factory reset |
 
 Config load order (`loadConfigBlobs`): `cfg` + `cfgx` from NVS; a missing or
@@ -902,7 +950,8 @@ Topic tables, payloads, subscriptions, retained handling and broker settings:
   keeps 4 B per valve instead of the published `ValveState` (a CRC
   collision, 2^-32 per change, leaves that change to the next full publish).
   The Rust key (`valve_publish_key`) also covers what `valves/<V>/flow` shows:
-  the state of the layer, the flow and the target.
+  the state of the layer and the target (up to Rust 2.2.15 the flow of the curve
+  as well).
 - Values: `systemState` for `common/state`, `publishedTarget` for
   `valves/<V>/target` (separate: the STM read-back, nothing while a restored
   target is not synced, the desired target during the emulation),
@@ -915,9 +964,12 @@ Topic tables, payloads, subscriptions, retained handling and broker settings:
 
 Entity tables and the user view: `docs/revamped/MQTT.md`. The table in
 `ha_discovery.cpp` is the source (`kEntityCount` 309). The Rust table
-(`core/src/ha_discovery.rs`) has 369: 25 kinds per valve instead of 20, the two
-coast sensors after the calibration state and, on a valve with the flow layer, the
-flow target, the flow and the flow state as the last kinds.
+(`core/src/ha_discovery.rs`) has 357 (369 up to Rust 2.2.15): 24 kinds per valve
+instead of 20, the two coast sensors after the calibration state and, on a valve
+with the flow layer, the flow target and the flow state as the last kinds. The
+flow sensor of Rust 2.2.8 to 2.2.15 is no entity any more: its config topic is in
+the list of the device and not among the current entities, so the prune of the
+next run deletes it.
 
 - Runs in mode 2; manual runs (`POST /api/mqtt/discovery`) also in mode 1
   (publish/republish need `separate`; delete does not). Triggers: every
@@ -964,7 +1016,7 @@ flow target, the flow and the flow state as the last kinds.
   `value_template` `{{ value | replace(',', '.') | float(None) }}` and
   `expire_after` max(3 x publishIntervalS, 60). Next calibration gets
   `value_template` `{{ value if value else 'None' }}` (its empty payload is
-  unknown in HA, not an invalid timestamp). The three flow entities read one
+  unknown in HA, not an invalid timestamp). The two flow entities read one
   JSON topic with `{{ value_json.<field> if value else None }}` (the empty
   message that clears it is unknown in HA as well). The valve entity gets
   `qos: 1` and, with protocol 3, `payload_stop: STOP`. The event entity lists
@@ -1101,8 +1153,8 @@ reaches `<main>events`, **W** = when the logged severity is Warning or worse,
 | 413 | valve_stale | Warning | W | yes | seconds |
 | 414 | service_move_done | Info | W | yes | counted / stop reason |
 | 415 | calib_stroke_short | Warning | W | yes | min(oc, cc) / minCounts |
-| 416 | flow_positioned | Info | W | yes | Rust 2.2.8: pulses from the reference end stop / target in % of the stroke / `ref +24`: refDelta of this positioning, empty without a measure. Not for one move from a held position |
-| 417 | flow_position_failed | Warning | W | yes | Rust 2.2.8: step 1 fallback target, 2 move to the end stop, 3 warm-up opening, 4 warm-up close, 5 final move, 6 keep, 7 lift (Rust 2.2.14) / STM error code, -1 no reply, -2 timeout, -3 R2 met an end stop a second time (Rust 2.2.14), or the stop reason / reason |
+| 416 | flow_positioned | Info | W | yes | Rust 2.2.8: the believed position in pulses above the closed end stop / target in % of the stroke / empty (up to 2.2.15 `ref +24`, the refDelta of the positioning). Not for one move from a held position, nor for a step of the regulator |
+| 417 | flow_position_failed | Warning | W | yes | Rust 2.2.8: step 1 fallback target, 5 the move, 6 keep (up to 2.2.15 also 2 move to the end stop, 3 warm-up opening, 4 warm-up close, 7 lift) / STM error code, -1 no reply, -2 timeout, -3 no position: neither the STM nor the layer has one of the valve after 10 min (Rust 2.2.16; in 2.2.14 and 2.2.15 R2 met an end stop a second time), or the stop reason / reason |
 | 418 | flow_hold_lost | Warning | W | yes | Rust 2.2.8: STM flags |
 | 419 | flow_curve_cut | Warning | - | yes | Rust 2.2.15: the valve keeps 16 points of NVS `flow` that `flowpts` does not vouch for, which may be 16 of a longer curve: 1 `flowpts` bad, 2 `flowpts` of another save (section 9). Not on MQTT: the event types of the Home Assistant event entity fill its payload with the longest fields
 | 500 | temp_sensor_failed | Warning | W | - | slot / raw / id |

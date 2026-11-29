@@ -15,6 +15,10 @@ use vdm_esp_core::flow_layer::{
     FlowConfig, FlowPoint, RefSide, FLOW_BLOB_SIZE, FLOW_LIFT_BLOB_SIZE, FLOW_POINTS_BLOB_MAX,
     FLOW_RECORD_SIZE,
 };
+use vdm_esp_core::flow_reg::{
+    decode_camera_topics, encode_camera_topics, encode_reg_params, CameraTopics, RegParams,
+    CAMERA_BLOB_MAX, CAMERA_TOPIC_MAX, REG_BLOB_SIZE,
+};
 use vdm_esp_core::legacy_import::{DROPPED_MESSENGER, LEGACY_TEMPS_BLOB};
 
 /// A config with an ext key away from its default.
@@ -1064,4 +1068,276 @@ fn flow_a_power_loss_between_flowpts_and_flow_the_boot_marks_the_curve_cut() {
     assert_eq!(st.shared().flow_config(3), cut);
     assert!(!st.shared().flow_curve_cut(3));
     assert_eq!(rig.host.with_code(EventCode::FlowCurveCut).len(), 3);
+}
+
+// ---------------------------------------------------------------- the flow regulator (Rust 2.2.16)
+
+/// The `flowreg` blob of `p`.
+fn reg_blob(p: &RegParams) -> [u8; REG_BLOB_SIZE] {
+    let mut b = [0u8; REG_BLOB_SIZE];
+    encode_reg_params(p, &mut b);
+    b
+}
+
+#[test]
+fn the_settings_of_the_flow_regulator_load_from_nvs_save_to_it_and_go_with_a_factory_reset() {
+    let rig = Rig::new();
+    let st = rig.storage();
+    let sh = st.shared();
+    assert_eq!(
+        (sh.flow_reg_revision(), sh.flow_reg()),
+        (0, RegParams::DEFAULT)
+    );
+    // Nothing stored: the defaults, published once.
+    st.load_flow_reg();
+    assert_eq!(
+        (sh.flow_reg_revision(), sh.flow_reg()),
+        (1, RegParams::DEFAULT)
+    );
+    // A save: the blob in NVS, the settings published.
+    let p = RegParams {
+        enabled: true,
+        gain_pct: 40,
+        settle_s: 60,
+        ..RegParams::DEFAULT
+    };
+    assert!(st.save_flow_reg(&p));
+    assert_eq!((sh.flow_reg_revision(), sh.flow_reg()), (2, p));
+    assert_eq!(rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_REG), reg_blob(&p));
+    // The next boot reads what NVS holds.
+    let q = RegParams { gain_pct: 80, ..p };
+    rig.dev.nvs.set_blob(NAMESPACE, KEY_FLOW_REG, &reg_blob(&q));
+    st.load_flow_reg();
+    assert_eq!((sh.flow_reg_revision(), sh.flow_reg()), (3, q));
+    // A failed write publishes nothing and changes nothing in NVS.
+    rig.dev
+        .nvs
+        .knobs()
+        .fail_set
+        .insert(KEY_FLOW_REG.to_string());
+    assert!(!st.save_flow_reg(&p));
+    assert_eq!((sh.flow_reg_revision(), sh.flow_reg()), (3, q));
+    assert_eq!(rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_REG), reg_blob(&q));
+    rig.dev.nvs.knobs().fail_set.clear();
+    // A damaged blob, a shorter and a longer one: the defaults, the regulator off.
+    let mut bad = reg_blob(&q).to_vec();
+    bad[9] ^= 1;
+    let mut long = reg_blob(&q).to_vec();
+    long.push(0);
+    for blob in [&bad[..], &reg_blob(&q)[..REG_BLOB_SIZE - 1], &long[..]] {
+        assert!(st.save_flow_reg(&q));
+        rig.dev.nvs.set_blob(NAMESPACE, KEY_FLOW_REG, blob);
+        st.load_flow_reg();
+        assert_eq!(sh.flow_reg(), RegParams::DEFAULT, "{}", blob.len());
+    }
+    // ... which the next save replaces.
+    assert!(st.save_flow_reg(&p));
+    assert_eq!(rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_REG), reg_blob(&p));
+    // A factory reset drops the key and the settings.
+    let before = sh.flow_reg_revision();
+    assert!(st.factory_reset());
+    assert!(!rig.dev.nvs.has(NAMESPACE, KEY_FLOW_REG));
+    assert_eq!(
+        (sh.flow_reg_revision(), sh.flow_reg()),
+        (before + 1, RegParams::DEFAULT)
+    );
+    // Without NVS: the defaults, nothing saved.
+    assert!(st.save_flow_reg(&p));
+    rig.dev.nvs.knobs().init_failed = true;
+    st.load_flow_reg();
+    assert_eq!(sh.flow_reg(), RegParams::DEFAULT);
+    assert!(!st.save_flow_reg(&p));
+    assert_eq!(sh.flow_reg(), RegParams::DEFAULT);
+    assert!(rig.host.events().is_empty());
+}
+
+const CAM_3: &[u8] = b"fm/rotameters/3/flow";
+const CAM_12: &[u8] = b"fm/rotameters/12/flow";
+
+/// The topic of the camera of `valve` in the shared table.
+fn camera(sh: &StorageShared, valve: u8) -> Vec<u8> {
+    sh.with_camera_topics(|t| t.get(valve).to_vec())
+}
+
+/// The topics of `t`, valve by valve. (The `==` of two tables also compares the bytes a longer
+/// topic left behind its successor.)
+fn topics(t: &CameraTopics) -> Vec<Vec<u8>> {
+    (0..12u8).map(|valve| t.get(valve).to_vec()).collect()
+}
+
+/// The `flowcam` blob of `t`.
+fn camera_blob(t: &CameraTopics) -> Vec<u8> {
+    let mut b = [0u8; CAMERA_BLOB_MAX];
+    let n = encode_camera_topics(t, &mut b);
+    b[..n].to_vec()
+}
+
+/// The NVS writes of `flowcam` since journal entry `from`.
+fn camera_writes(rig: &Rig, from: usize) -> usize {
+    rig.dev.journal.entries()[from..]
+        .iter()
+        .filter(|e| e.starts_with("nvs set vdmrev/flowcam"))
+        .count()
+}
+
+#[test]
+fn the_camera_topics_load_from_nvs_save_to_it_and_go_with_a_factory_reset() {
+    let rig = Rig::new();
+    let st = rig.storage();
+    let sh = st.shared();
+    assert_eq!((sh.camera_revision(), sh.cameras_loaded()), (0, false));
+    // Nothing stored: no topic, published once, no heap block for a table that is not there.
+    rig.dev.heap.state().granted.clear();
+    assert!(st.load_camera_topics());
+    assert_eq!((sh.camera_revision(), sh.cameras_loaded()), (1, true));
+    assert!(rig.dev.heap.state().granted.is_empty());
+    assert_eq!(camera(sh, 2), b"");
+    // A save: the whole table in NVS (through a transient block of the longest blob), published.
+    assert!(st.save_camera_topic(2, CAM_3));
+    assert!(st.save_camera_topic(11, CAM_12));
+    assert_eq!((sh.camera_revision(), sh.cameras_loaded()), (3, true));
+    assert_eq!(
+        rig.dev.heap.state().granted,
+        [CAMERA_BLOB_MAX, CAMERA_BLOB_MAX]
+    );
+    assert_eq!(
+        (camera(sh, 0), camera(sh, 2), camera(sh, 11)),
+        (vec![], CAM_3.to_vec(), CAM_12.to_vec())
+    );
+    let blob = rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_CAMERAS);
+    assert_eq!(blob.len(), 6 + 12 + CAM_3.len() + CAM_12.len() + 4);
+    let mut stored = Box::<CameraTopics>::default();
+    assert!(decode_camera_topics(&blob, &mut stored));
+    sh.with_camera_topics(|t| assert_eq!(topics(t), topics(&stored)));
+    // A valve out of range, a wildcard, a topic of 96 bytes: refused, nothing written.
+    let from = rig.dev.journal.entries().len();
+    assert!(!st.save_camera_topic(12, CAM_3));
+    assert!(!st.save_camera_topic(2, b"fm/rotameters/+/flow"));
+    assert!(!st.save_camera_topic(2, &[b'a'; CAMERA_TOPIC_MAX + 1]));
+    assert_eq!(sh.camera_revision(), 3);
+    assert_eq!(camera(sh, 2), CAM_3);
+    assert_eq!(camera_writes(&rig, from), 0);
+    // An empty topic takes the camera of the valve away.
+    assert!(st.save_camera_topic(11, b""));
+    assert_eq!((sh.camera_revision(), camera(sh, 11)), (4, vec![]));
+    // The next boot reads what NVS holds, through a block of its length.
+    let mut other = Box::new(CameraTopics::NONE);
+    assert!(other.set(5, b"fm/rotameters/6/flow"));
+    let other_blob = camera_blob(&other);
+    rig.dev
+        .nvs
+        .set_blob(NAMESPACE, KEY_FLOW_CAMERAS, &other_blob);
+    rig.dev.heap.state().granted.clear();
+    assert!(st.load_camera_topics());
+    assert_eq!(rig.dev.heap.state().granted, [other_blob.len()]);
+    assert_eq!(sh.camera_revision(), 5);
+    sh.with_camera_topics(|t| assert_eq!(topics(t), topics(&other)));
+    // A failed write publishes nothing: RAM and NVS keep the table, with the old topic of the
+    // valve or without one.
+    rig.dev
+        .nvs
+        .knobs()
+        .fail_set
+        .insert(KEY_FLOW_CAMERAS.to_string());
+    assert!(!st.save_camera_topic(5, CAM_3));
+    assert!(!st.save_camera_topic(5, b""));
+    assert!(!st.save_camera_topic(4, CAM_3));
+    assert_eq!((sh.camera_revision(), sh.cameras_loaded()), (5, true));
+    sh.with_camera_topics(|t| assert_eq!(topics(t), topics(&other)));
+    assert_eq!(
+        rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_CAMERAS),
+        other_blob
+    );
+    rig.dev.nvs.knobs().fail_set.clear();
+    // No memory for the blob buffer of a save: the same.
+    rig.dev.heap.state().fail_all = true;
+    assert!(!st.save_camera_topic(5, CAM_3));
+    rig.dev.heap.state().fail_all = false;
+    assert_eq!(sh.camera_revision(), 5);
+    sh.with_camera_topics(|t| assert_eq!(topics(t), topics(&other)));
+    // A damaged blob: no topic. Nothing of it can be lost, so the next save replaces it.
+    let mut bad = other_blob.clone();
+    bad[20] ^= 1;
+    rig.dev.nvs.set_blob(NAMESPACE, KEY_FLOW_CAMERAS, &bad);
+    assert!(st.load_camera_topics());
+    assert_eq!((sh.camera_revision(), camera(sh, 5)), (6, vec![]));
+    assert!(st.save_camera_topic(1, CAM_3));
+    let mut only = Box::new(CameraTopics::NONE);
+    assert!(only.set(1, CAM_3));
+    assert_eq!(
+        rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_CAMERAS),
+        camera_blob(&only)
+    );
+    // A table that is there and no memory to read it: no topic, and no save over the topics NVS
+    // holds. A save tries the load again first, and keeps them once it worked.
+    rig.dev.heap.state().fail_all = true;
+    assert!(!st.load_camera_topics());
+    assert_eq!((sh.camera_revision(), sh.cameras_loaded()), (8, false));
+    assert_eq!(camera(sh, 1), b"");
+    assert!(!st.save_camera_topic(3, CAM_12));
+    assert!(!st.ensure_cameras_loaded());
+    assert_eq!(
+        rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_CAMERAS),
+        camera_blob(&only)
+    );
+    rig.dev.heap.state().fail_all = false;
+    let before = sh.camera_revision();
+    assert!(st.save_camera_topic(3, CAM_12));
+    assert_eq!(
+        (sh.camera_revision(), sh.cameras_loaded()),
+        (before + 2, true)
+    );
+    assert_eq!(
+        (camera(sh, 1), camera(sh, 3)),
+        (CAM_3.to_vec(), CAM_12.to_vec())
+    );
+    assert!(only.set(3, CAM_12));
+    assert_eq!(
+        rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_CAMERAS),
+        camera_blob(&only)
+    );
+    // A loaded table is not read again by a save.
+    let before = sh.camera_revision();
+    assert!(st.ensure_cameras_loaded());
+    assert!(st.save_camera_topic(3, b""));
+    assert_eq!(sh.camera_revision(), before + 1);
+    // A factory reset drops the key and the table; saves go on.
+    assert!(st.factory_reset());
+    assert!(!rig.dev.nvs.has(NAMESPACE, KEY_FLOW_CAMERAS));
+    assert_eq!(
+        (sh.camera_revision(), sh.cameras_loaded()),
+        (before + 2, true)
+    );
+    assert_eq!(camera(sh, 1), b"");
+    assert!(st.save_camera_topic(0, CAM_3));
+    // Without NVS: no topic, not what NVS holds, nothing saved.
+    rig.dev.nvs.knobs().init_failed = true;
+    assert!(!st.load_camera_topics());
+    assert!(!sh.cameras_loaded());
+    assert_eq!(camera(sh, 0), b"");
+    assert!(!st.save_camera_topic(0, CAM_12));
+    assert!(rig.host.events().is_empty());
+}
+
+#[test]
+fn the_longest_camera_table_fits_its_blob_and_its_blocks() {
+    let rig = Rig::new();
+    let st = rig.storage();
+    let sh = st.shared();
+    assert!(st.load_camera_topics());
+    let mut all = Box::new(CameraTopics::NONE);
+    for valve in 0..12u8 {
+        let topic = [b'a' + valve; CAMERA_TOPIC_MAX];
+        assert!(st.save_camera_topic(valve, &topic));
+        assert!(all.set(valve, &topic));
+    }
+    let blob = rig.dev.nvs.get_blob(NAMESPACE, KEY_FLOW_CAMERAS);
+    assert_eq!(blob.len(), CAMERA_BLOB_MAX);
+    assert_eq!(blob, camera_blob(&all));
+    assert!(st.save_camera_topic(11, b""));
+    rig.dev.nvs.set_blob(NAMESPACE, KEY_FLOW_CAMERAS, &blob);
+    rig.dev.heap.state().granted.clear();
+    assert!(st.load_camera_topics());
+    assert_eq!(rig.dev.heap.state().granted, [CAMERA_BLOB_MAX]);
+    sh.with_camera_topics(|t| assert_eq!(topics(t), topics(&all)));
 }

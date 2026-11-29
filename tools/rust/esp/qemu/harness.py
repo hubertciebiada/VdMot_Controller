@@ -88,6 +88,9 @@ Scenarios (default: all but health):
   nvs        an NVS made by ESP-IDF's generator with the C++ codec's cfg/cfgx blobs and the C++
              counters: the Rust app serves the same config document as the C++ codec; a config
              saved by the Rust app is decoded by the C++ codec from the NVS it wrote
+  flowreg    Rust 2.2.16: the settings of the flow regulator and a camera topic of 95 bytes on
+             every valve saved over HTTP (NVS flowreg 28 B, flowcam 1162 B) with their refusals,
+             and a power-on boot that reads them back; the httpd stack of /api/health
   dashboard  the dashboard files: gzip bytes, ETag, Cache-Control, 304 for a matching
              If-None-Match (no Content-Type), the gunzipped files equal software_esp32_rust/web
   api        every GET route against the document structure of software_esp32_rust/tools/
@@ -1177,14 +1180,14 @@ class Harness:
             for n in range(1, 7):
                 a = request(self.port, "GET", "/api/log", timeout=60)
                 text = a.text()
-                if "fw 2.2.15-revamped" in text[len(cpp_log):] or a.status != 200:
+                if "fw 2.2.16-revamped" in text[len(cpp_log):] or a.status != 200:
                     break
                 time.sleep(5)
             log(f"  GET /api/log (download {n}) -> {a.status}, {len(a.body)} B, transfer-encoding "
                 f"{a.headers.get('transfer-encoding')}; last line {text.strip().splitlines()[-1]!r}")
             check(a.status == 200 and a.headers.get("transfer-encoding") == "chunked", "log download")
             check(text.startswith(cpp_log.decode()), "the C++ lines are not the start of the log")
-            check("fw 2.2.15-revamped" in text[len(cpp_log):], "no Rust boot event in the log")
+            check("fw 2.2.16-revamped" in text[len(cpp_log):], "no Rust boot event in the log")
         finally:
             q.quit()
         part = fl.read()[SPIFFS_OFFSET:SPIFFS_OFFSET + SPIFFS_SIZE]
@@ -1265,6 +1268,77 @@ class Harness:
               and back["mqtt"]["rootTopic"] == "rust" and back["station"] == "NvsCpp",
               "the C++ codec does not read what the Rust app saved")
         check(keys.get("boots") == 42, f"boots {keys.get('boots')}")
+
+    # ------------------------------------------------------------ flow regulator (Rust 2.2.16)
+
+    def scenario_flowreg(self) -> None:
+        rust = self.image(self.args.rust_image)
+        work = os.path.join(self.args.workdir, "flowreg")
+        fl = self.flash("flowreg").app(0, self.cpp).app(1, rust)
+        fl.put(OTADATA_OFFSET, AFTER_CPP_OTA)
+        fl.put(NVS_OFFSET, self.nvs_with("flowreg", {"station": "FlowReg"}, []))
+        fl.write()
+        topics = {n: f"fm/rotameters/{n:02d}/".ljust(95, "x") for n in range(1, 13)}
+        # (the boot reads the blobs on the main task, which /api/health does not list: a stack
+        # too small for it ends the boot; httpd is listed from the first resource sample on)
+        tasks = ("httpd",)
+        q = self.qemu(fl, "flowreg")
+        try:
+            self.rust_up(q, 0, FS_BOOT_TIMEOUT_S)
+            a = request(self.port, "GET", "/api/flow/reg")
+            log(f"  GET /api/flow/reg -> {a}")
+            check(a.status == 200 and a.json().get("enabled") is False and a.json().get("gainPct") == 60,
+                  "the regulator settings are not the defaults")
+            a = request(self.port, "GET", "/api/valves/12/flow/camera")
+            log(f"  GET /api/valves/12/flow/camera -> {a}")
+            check(a.status == 200 and a.json() == {"valve": 12, "topic": ""}, "a camera topic without a save")
+            a = request(self.port, "POST", "/api/flow/reg", b'{"gainPct":50,"staleS":200}')
+            log(f"  POST /api/flow/reg gainPct 50, staleS 200 -> {a}")
+            check(a.status == 200 and a.json().get("gainPct") == 50 and a.json().get("staleS") == 200
+                  and a.json().get("enabled") is False, "regulator settings not saved")
+            a = request(self.port, "POST", "/api/flow/reg", b'{"staleS":10}')
+            log(f"  POST /api/flow/reg staleS 10 -> {a}")
+            check(a.status == 400, "a stale time below the time to settle was taken")
+            for n, topic in topics.items():
+                a = request(self.port, "POST", f"/api/valves/{n}/flow/camera",
+                            json.dumps({"topic": topic}).encode())
+                check(a.status == 200 and a.json() == {"valve": n, "topic": topic},
+                      f"camera topic of valve {n} not saved: {a}")
+            log("  POST /api/valves/{1..12}/flow/camera with topics of 95 bytes -> 200")
+            a = request(self.port, "POST", "/api/valves/1/flow/camera", b'{"topic":"fm/+/flow"}')
+            log(f"  POST /api/valves/1/flow/camera with a wildcard -> {a}")
+            check(a.status == 400, "a wildcard topic was taken")
+            time.sleep(12)
+            self.heap("after the settings and 12 camera topics of 95 bytes", tasks)
+        finally:
+            q.quit()
+        flash = fl.read()
+        keys = nvs_read(flash, work)
+        sizes = {k: len(keys[k]) for k in ("flowreg", "flowcam") if isinstance(keys.get(k), bytes)}
+        log(f"  NVS after: flowreg and flowcam {sizes}")
+        check(sizes == {"flowreg": 28, "flowcam": 1162}, "the NVS blobs of the regulator")
+        # power on: the boot decodes the longest table of topics
+        q = self.qemu(fl, "flowreg-2")
+        try:
+            self.rust_up(q, 0, FS_BOOT_TIMEOUT_S)
+            a = request(self.port, "GET", "/api/flow/reg")
+            log(f"  after the restart: GET /api/flow/reg -> {a}")
+            check(a.status == 200 and a.json().get("gainPct") == 50 and a.json().get("staleS") == 200,
+                  "the regulator settings did not come back")
+            for n, topic in topics.items():
+                a = request(self.port, "GET", f"/api/valves/{n}/flow/camera")
+                check(a.status == 200 and a.json() == {"valve": n, "topic": topic},
+                      f"camera topic of valve {n} did not come back: {a}")
+            log("  after the restart: GET /api/valves/{1..12}/flow/camera -> the 12 topics")
+            a = request(self.port, "GET", "/api/valves")
+            flows = [v.get("flow", {}) for v in a.json().get("valves", [])] if a.status == 200 else []
+            log(f"  GET /api/valves -> {a.status}, flow.lpm of valve 1: {flows[0].get('lpm') if flows else None}")
+            check(len(flows) == 12 and all(f.get("lpm") is None and "over" not in f for f in flows),
+                  "a reading without a camera message")
+            time.sleep(12)
+            self.heap("after the boot with the longest flowcam blob", tasks)
+        finally:
+            q.quit()
 
     # ------------------------------------------------------------ dashboard
 
@@ -1818,7 +1892,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("scenarios", nargs="*",
                    default=["boot", "rollback", "deadline", "badfs", "ota", "netwatch", "littlefs", "nvs",
-                            "dashboard", "api", "mqtt", "soak", "uploads"])
+                            "flowreg", "dashboard", "api", "mqtt", "soak", "uploads"])
     p.add_argument("--bootloader", default="/src/software_esp32/bootloader_dio_40m.bin")
     p.add_argument("--partitions", default="/src/software_esp32/partitions.bin")
     p.add_argument("--cpp-image", required=True)

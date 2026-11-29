@@ -281,7 +281,7 @@ pub struct DiscoveryMessage {
 // ---------------------------------------------------------------- layout
 
 const COMMON_COUNT: usize = 4;
-const VALVE_KINDS: usize = 25;
+const VALVE_KINDS: usize = 24;
 const VALVES_FIRST: usize = COMMON_COUNT;
 const TEMPS_FIRST: usize = VALVES_FIRST + VALVE_COUNT as usize * VALVE_KINDS;
 const VOLTS_FIRST: usize = TEMPS_FIRST + TEMP_SLOT_COUNT as usize;
@@ -289,7 +289,7 @@ const TAIL_FIRST: usize = VOLTS_FIRST + VOLT_SLOT_COUNT as usize;
 const TAIL_COUNT: usize = 23;
 /// entity count (DESIGN.md)
 const ENTITY_COUNT: u16 = (TAIL_FIRST + TAIL_COUNT) as u16;
-const _: () = assert!(ENTITY_COUNT == 369, "entity count (DESIGN.md)");
+const _: () = assert!(ENTITY_COUNT == 357, "entity count (DESIGN.md)");
 
 const DROP_GLOBAL: usize = 2;
 const DROP_KINDS: usize = 7;
@@ -335,8 +335,6 @@ enum Kind {
     Button,
     /// number in l/min: `flow/set` commands it, `targetLpm` of `valves/<V>/flow` reports it
     FlowTarget,
-    /// sensor in l/min: `lpm` of `valves/<V>/flow`
-    Flow,
     /// enum sensor: `state` of `valves/<V>/flow`
     FlowState,
 }
@@ -442,7 +440,6 @@ const VALVE_DEFS: [ValveDef; VALVE_KINDS] = {
         vdef(C::Sensor, Kind::Sync, Always, New, Esp, b"sync", b"target delivery", Topic::ValveSync, None),
         vdef(C::Button, Kind::Button, Always, New, EspStm, b"calibrate", b"calibrate", Topic::CmdValveCalibrate, Some("mdi:tune-vertical")),
         vdef(C::Number, Kind::FlowTarget, Flow, New, EspStm, b"flowTarget", b"flow target", Topic::ValveFlowSet, Some("mdi:waves-arrow-right")),
-        vdef(C::Sensor, Kind::Flow, Flow, New, EspStm, b"flow", b"flow", Topic::ValveFlow, Some("mdi:waves-arrow-right")),
         vdef(C::Sensor, Kind::FlowState, Flow, New, EspStm, b"flowState", b"flow state", Topic::ValveFlow, Some("mdi:state-machine")),
     ]
 };
@@ -666,7 +663,6 @@ const EMPTY_AS_NONE_TEMPLATE: &str = "{{ value if value else 'None' }}";
 const FLOW_COMMAND_TEMPLATE: &str = "{{ '%.3f' | format(value) }}";
 // `valves/<V>/flow`: the empty message that clears the topic is unknown, no template error.
 const FLOW_TARGET_TEMPLATE: &str = "{{ value_json.targetLpm if value else None }}";
-const FLOW_TEMPLATE: &str = "{{ value_json.lpm if value else None }}";
 const FLOW_STATE_TEMPLATE: &str = "{{ value_json.state if value else None }}";
 
 // ---------------------------------------------------------------- helpers
@@ -992,12 +988,6 @@ fn valve_entity(
             e.device_class = Some("enum");
             e.options = &SYNC_OPTIONS;
             e.category = Category::Diagnostic;
-        }
-        Kind::Flow => {
-            e.value_template = Some(FLOW_TEMPLATE);
-            e.device_class = Some("volume_flow_rate");
-            e.state_class = Some("measurement");
-            e.unit = cat(&[FLOW_UNIT])?;
         }
         Kind::FlowState => {
             e.value_template = Some(FLOW_STATE_TEMPLATE);

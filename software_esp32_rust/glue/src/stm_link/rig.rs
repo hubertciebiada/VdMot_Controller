@@ -30,6 +30,8 @@ pub(super) struct HostState {
     pub revision: u32,
     pub flow: Box<[FlowConfig; VALVE_COUNT as usize]>,
     pub flow_revision: u32,
+    pub flow_reg: RegParams,
+    pub flow_reg_revision: u32,
     pub load_source: LoadSource,
     pub config_saved: bool,
     pub config_reads: u32,
@@ -46,6 +48,8 @@ pub(super) struct HostState {
     pub events: Vec<Event>,
     // mqtt
     pub regulator: RegulatorInput,
+    /// what the cameras read since the last pass (valve, reading), taken by it
+    pub readings: Vec<(u8, Reading)>,
     // ota
     pub restart_pending: bool,
 }
@@ -64,6 +68,8 @@ impl Default for HostState {
             revision: 0,
             flow: Box::default(),
             flow_revision: 0,
+            flow_reg: RegParams::DEFAULT,
+            flow_reg_revision: 0,
             load_source: LoadSource::Stored,
             config_saved: false,
             config_reads: 0,
@@ -77,6 +83,7 @@ impl Default for HostState {
             brake_results: Vec::new(),
             events: Vec::new(),
             regulator: RegulatorInput::default(),
+            readings: Vec::new(),
             restart_pending: false,
         }
     }
@@ -166,6 +173,19 @@ impl StmLinkHost for FakeHost {
     }
     fn with_flow_config(&mut self, f: &mut dyn FnMut(&[FlowConfig; VALVE_COUNT as usize])) {
         f(&self.s().flow);
+    }
+    fn flow_reg_revision(&mut self) -> u32 {
+        self.s().flow_reg_revision
+    }
+    fn flow_reg(&mut self) -> RegParams {
+        self.s().flow_reg
+    }
+    fn take_flow_readings(&mut self, f: &mut dyn FnMut(u8, Reading)) {
+        // outside the lock, as the shared object of mqtt calls it
+        let taken = core::mem::take(&mut self.s().readings);
+        for (valve, reading) in taken {
+            f(valve, reading);
+        }
     }
     fn boot_load_source(&mut self) -> LoadSource {
         self.s().load_source

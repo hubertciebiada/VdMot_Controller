@@ -67,6 +67,17 @@ pub struct LineStm {
     /// Rust 2.2.8: the service hold after a svmov and the keep of `skeep`
     pub svc_hold: [bool; 12],
     pub keep: [bool; 12],
+    /// a closing service move of the valve meets the closed end stop after this many pulses
+    /// (None: it counts its pulses)
+    pub close_end: [Option<u32>; 12],
+    /// the position in % each valve reports (40: the golden)
+    pub pos: [u8; 12],
+    /// a `stgtp` drives the valve to its target at once (else it stays where it reports)
+    pub drives: bool,
+    /// the STM has no position of the valve (the gvlvy flag needsRef): a `stgtp` makes it run
+    /// the valve to an end stop first, counted in `references`
+    pub needs_ref: [bool; 12],
+    pub references: u32,
     /// the last move of each valve: dir, requested, counted, stop (the gvlvy record)
     pub last_move: [(u8, u32, u32, u8); 12],
     pub answers: BTreeMap<String, Answer>,
@@ -95,6 +106,11 @@ impl Default for LineStm {
             assembly: [false; 12],
             svc_hold: [false; 12],
             keep: [false; 12],
+            close_end: [None; 12],
+            pos: [40; 12],
+            drives: false,
+            needs_ref: [false; 12],
+            references: 0,
             last_move: [LineStm::GOLDEN_MOVE; 12],
             answers: BTreeMap::new(),
             lines: Vec::new(),
@@ -255,6 +271,12 @@ impl LineStm {
             self.target[vi] = stoi(t[2]) as u8;
             self.assembly[vi] = false;
             self.end_hold(v);
+            if core::mem::take(&mut self.needs_ref[vi]) {
+                self.references += 1;
+            }
+            if self.drives {
+                self.pos[vi] = self.target[vi];
+            }
             return "stgtp".to_string();
         }
         if cmd == "staop" {
@@ -321,14 +343,13 @@ impl LineStm {
             return "stlnt".to_string();
         }
         if cmd == "svmov" && self.protocol >= 2 {
-            // The move ends at once: a close meets the end stop after 97 pulses, an opening
-            // move counts its pulses; the valve stays held (the keep stays).
+            // The move ends at once and counts its pulses; a close of a valve with `close_end`
+            // meets the closed end stop first. The valve stays held (the keep stays).
             if one && t.len() > 3 {
                 let (dir, counts) = (stoi(t[2]) as u8, stoi(t[3]) as u32);
-                self.last_move[vi] = if dir == 1 {
-                    (1, counts, counts.min(97), 2)
-                } else {
-                    (0, counts, counts, 1)
+                self.last_move[vi] = match self.close_end[vi] {
+                    Some(end) if dir == 1 && counts > end => (1, counts, end, 2),
+                    _ => (dir, counts, counts, 1),
                 };
                 self.svc_hold[vi] = true;
             }
@@ -346,13 +367,15 @@ impl LineStm {
     fn valve_ex(&self, v: usize, v3: bool) -> String {
         let (dir, req, cnt, stop) = self.last_move[v];
         let mut s = format!(
-            "{}{v} 1 40 {} 21 3120 3350 -230 0 57 0 0 0 {dir} {req} {cnt} {stop} 412 8123",
+            "{}{v} 1 {} {} 21 3120 3350 -230 0 57 0 0 0 {dir} {req} {cnt} {stop} 412 8123",
             if v3 { "gvlvy " } else { "gvlvx " },
+            self.pos[v],
             self.target[v]
         );
         if v3 {
             // disjoint bits: `+` is the `|`
-            let hold = u16::from(self.assembly[v]) * 256
+            let hold = u16::from(self.needs_ref[v]) * 8
+                + u16::from(self.assembly[v]) * 256
                 + u16::from(self.svc_hold[v]) * 512
                 + u16::from(self.keep[v]) * 1024;
             s += &format!(" {hold} 0 50 {} 0 0", self.target[v]);

@@ -505,6 +505,7 @@ class Flow(unittest.TestCase):  # the flow layer (Rust 2.2.8)
         self.assertEqual(r.status, 200)
         self.assertEqual(list(r.json), ["valve", "config", "flow", "refDelta", "curveCut"])
         self.assertIs(r.json["curveCut"], False)
+        self.assertIsNone(r.json["refDelta"])  # always, since Rust 2.2.16
         self.assertEqual(r.json["flow"], self.OFF)
         self.assertEqual(r.json["config"]["qmax"], 2.7)
         self.assertEqual(r.json["config"]["minIntervalS"], 60)
@@ -563,7 +564,8 @@ class Flow(unittest.TestCase):  # the flow layer (Rust 2.2.8)
         self.assertEqual((r.status, r.json["detail"]), (400, "counts 0..10000"))
         self.assertEqual(req("POST", "/api/valves/1/flow/counts", {"counts": 700}).status, 202)
         v = req("GET", "/api/valves").json["valves"][0]
-        self.assertEqual((v["flow"]["state"], v["flow"]["counts"], v["flow"]["lpm"]), ("held", 700, 0.271))
+        # no camera on the rotameter of the loop: no flow (Rust 2.2.16)
+        self.assertEqual((v["flow"]["state"], v["flow"]["counts"], v["flow"]["lpm"]), ("held", 700, None))
         self.assertEqual(v["pos"], 29)
         # a target is a percentage of the stroke, the position follows
         self.assertEqual(req("POST", "/api/valves/1/target", {"target": 37}).status, 202)
@@ -603,6 +605,129 @@ class Flow(unittest.TestCase):  # the flow layer (Rust 2.2.8)
         r = req("POST", "/api/valves/1/flow/target", {"x": 1})
         self.assertEqual((r.status, r.json), (400, {"error": "invalid", "detail": "unknown key"}))
         self.assertEqual(req("GET", "/api/valves/1/flow/target").status, 405)
+
+    def test_lpm_is_what_the_camera_reads(self):  # Rust 2.2.16
+        d = device(proto=3)
+        d.stm_version = "2.2.8-revamped_C2"
+        req("POST", "/api/valves/1/flow", self.CURVE)
+        self.assertEqual(req("POST", "/api/valves/1/flow/counts", {"counts": 700}).status, 202)
+
+        def flow(n=0):
+            return req("GET", "/api/valves").json["valves"][n]["flow"]
+
+        keys = ["enabled", "state", "counts", "targetCounts", "lpm", "targetLpm", "ms", "peak"]
+        # no camera on the rotameter: no flow, whatever the curve gives at the held position
+        self.assertEqual((flow()["counts"], flow()["lpm"], list(flow())), (700, None, keys))
+        # a camera reads once the valve holds a position (the loop of the mock: the curve and 6 % more) ...
+        self.assertEqual(req("POST", "/api/valves/1/flow/camera", {"topic": "fm/rotameters/1/flow"}).status, 200)
+        self.assertEqual((flow()["lpm"], list(flow())), (0.288, keys))
+        # ... and again after every move: to a target in %, to a target in l/min (near it, not it)
+        self.assertEqual(req("POST", "/api/valves/1/target", {"target": 37}).status, 202)
+        self.assertEqual((flow()["counts"], flow()["lpm"]), (888, 1.06))
+        r = req("POST", "/api/valves/1/flow/target", {"lpm": 2.0})
+        self.assertEqual((r.status, r.json["clipped"]), (202, False))
+        self.assertAlmostEqual(r.json["lpm"], 2.0, delta=0.01)  # the target as the curve keeps it
+        self.assertAlmostEqual(flow()["lpm"], 2.0 * 1.06, delta=0.01)
+        self.assertEqual(flow()["targetLpm"], 2.0)
+        # the float past the scale: `over` takes the place of `lpm`, and a move does not bring it back
+        d.valves[0]["reading"] = "over"
+        over = ["over" if k == "lpm" else k for k in keys]
+        self.assertEqual((list(flow()), flow()["over"]), (over, True))
+        self.assertEqual(req("GET", "/api/valves/1/flow").json["flow"], flow())
+        self.assertEqual(req("POST", "/api/valves/1/target", {"target": 30}).status, 202)
+        self.assertIs(flow()["over"], True)
+        # a camera reads with the layer off too; without a camera there is no reading
+        d.valves[1].update(camera="fm/rotameters/2/flow", reading=0.8)
+        self.assertEqual(flow(1), dict(self.OFF, lpm=0.8))
+        self.assertEqual(req("POST", "/api/valves/2/flow/camera", {"topic": ""}).status, 200)
+        self.assertEqual(flow(1), self.OFF)
+        # the layer off again: no held position, and the camera of the mock reads nothing
+        d.valves[0]["reading"] = 1.0
+        self.assertEqual(req("POST", "/api/valves/1/flow", {"enabled": False}).json["flow"], self.OFF)
+
+    def test_camera_topic(self):  # Rust 2.2.16
+        device(proto=3)
+        url = "/api/valves/3/flow/camera"
+        self.assertEqual(req("GET", url).json, {"valve": 3, "topic": ""})
+        r = req("POST", url, {"topic": "fm/rotameters/3/flow"})
+        self.assertEqual((r.status, r.json), (200, {"valve": 3, "topic": "fm/rotameters/3/flow"}))
+        self.assertEqual(req("GET", url).json, r.json)
+        self.assertEqual(req("GET", "/api/valves/2/flow/camera").json, {"valve": 2, "topic": ""})
+        longest = "t" * 95
+        r = req("POST", "/api/valves/12/flow/camera", {"topic": longest})
+        self.assertEqual((r.status, r.json), (200, {"valve": 12, "topic": longest}))
+        # refused, nothing changed: a wildcard, no string, no topic, 96 bytes, a JSON escape
+        rule = {"error": "out_of_range", "detail": "topic at most 95 bytes, no wildcard, no escape"}
+        for body in ({"topic": "fm/+/flow"}, {"topic": "fm/#"}, {"topic": 7}, {"topic": None}, {},
+                     {"topic": longest + "t"}):
+            r = req("POST", url, body)
+            self.assertEqual((r.status, r.json), (400, rule), body)
+        two_bytes = "ż"  # one character, two bytes of UTF-8
+        for raw in (b'{"topic":"fm\\/x"}', b'{"topic":"fm\\u002fx"}', ('{"topic":"' + two_bytes * 48 + '"}').encode()):
+            r = req("POST", url, raw=raw)
+            self.assertEqual((r.status, r.json), (400, rule), raw)
+        for body in ({"x": 1}, {"topic": "a/b", "x": 1}):
+            r = req("POST", url, body)
+            self.assertEqual((r.status, r.json), (400, {"error": "invalid", "detail": "unknown key"}), body)
+        self.assertEqual(req("GET", url).json["topic"], "fm/rotameters/3/flow")
+        r = req("POST", url, raw=('{"topic":"' + two_bytes * 47 + '"}').encode())
+        self.assertEqual((r.status, r.json["topic"]), (200, two_bytes * 47))
+        # an empty topic takes the camera away
+        r = req("POST", url, {"topic": ""})
+        self.assertEqual((r.status, r.json), (200, {"valve": 3, "topic": ""}))
+        self.assertEqual(req("GET", "/api/valves/12/flow/camera").json["topic"], longest)
+        self.assertEqual(req("DELETE", url).status, 405)
+        self.assertEqual(req("POST", url, {"topic": "a/b"}, marker=False).status, 403)
+        for path in ("/api/valves/13/flow/camera", "/api/valves/3/camera", "/api/valves/3/target/camera"):
+            self.assertEqual(req("GET", path).status, 404, path)
+        # the topics are no part of the documents the dashboard polls
+        self.assertNotIn(longest, req("GET", "/api/valves").text + req("GET", "/api/config").text)
+
+    def test_regulator_settings(self):  # Rust 2.2.16
+        device(proto=3)
+        url = "/api/flow/reg"
+        default = {"enabled": False, "gainPct": 60, "deadbandLpm": 0.1, "minStep": 10, "maxStep": 80,
+                   "playCounts": 30, "settleS": 45, "staleS": 180, "parkCounts": 75, "topCounts": 100}
+        r = req("GET", url)
+        self.assertEqual((r.status, r.json, list(r.json)), (200, default, list(default)))
+        r = req("POST", url, {"gainPct": 40, "deadbandLpm": 0.05, "enabled": True})
+        patched = dict(default, enabled=True, gainPct=40, deadbandLpm=0.05)
+        self.assertEqual((r.status, r.json, list(r.json)), (200, patched, list(default)))
+        self.assertEqual(req("GET", url).json, patched)
+        stale = "staleS above settleS, at most 3600"
+        for body, detail in [({"gainPct": 9}, "gainPct 10..100"), ({"gainPct": 101}, "gainPct 10..100"),
+                             ({"gainPct": 40.5}, "gainPct 10..100"), ({"gainPct": 256}, "gainPct 10..100"),
+                             ({"enabled": 1}, "enabled true|false"),
+                             ({"deadbandLpm": 1.001}, "deadbandLpm 0..1"), ({"deadbandLpm": -0.1}, "deadbandLpm 0..1"),
+                             ({"deadbandLpm": 0.0005}, "deadbandLpm 0..1"), ({"deadbandLpm": True}, "deadbandLpm 0..1"),
+                             ({"minStep": 0}, "minStep 1..1000"), ({"minStep": "10"}, "minStep 1..1000"),
+                             ({"maxStep": 9}, "maxStep minStep..1000"), ({"maxStep": 1001}, "maxStep minStep..1000"),
+                             ({"minStep": 81}, "maxStep minStep..1000"),
+                             ({"playCounts": 1001}, "playCounts 0..1000"), ({"settleS": 601}, "settleS 0..600"),
+                             ({"staleS": 45}, stale), ({"staleS": 3601}, stale), ({"settleS": 180}, stale),
+                             ({"parkCounts": 1001}, "parkCounts 0..1000"), ({"topCounts": -1}, "topCounts 0..1000"),
+                             ({"topCounts": 65536}, "topCounts 0..1000"),
+                             # a member that is no whole number is refused before the settings as a whole
+                             ({"gainPct": 5, "minStep": 2.5}, "minStep 1..1000")]:
+            r = req("POST", url, body)
+            self.assertEqual((r.status, r.json), (400, {"error": "out_of_range", "detail": detail}), body)
+        for body in ({"gain": 40}, {"enabled": False, "x": 1}):
+            r = req("POST", url, body)
+            self.assertEqual((r.status, r.json), (400, {"error": "invalid", "detail": "unknown key"}), body)
+        self.assertEqual(req("GET", url).json, patched)
+        # the ends of the ranges
+        ends = {"gainPct": 100, "deadbandLpm": 1, "minStep": 1000, "maxStep": 1000, "playCounts": 1000,
+                "settleS": 600, "staleS": 3600, "parkCounts": 1000, "topCounts": 1000}
+        self.assertEqual(req("POST", url, ends).json, dict(patched, **ends))
+        ends = {"gainPct": 10, "deadbandLpm": 0, "minStep": 1, "maxStep": 1, "playCounts": 0, "settleS": 0,
+                "staleS": 1, "parkCounts": 0, "topCounts": 0}
+        self.assertEqual(req("POST", url, ends).json, dict(patched, **ends))
+        self.assertEqual(req("DELETE", url).status, 405)
+        self.assertEqual(req("POST", url, {"enabled": False}, marker=False).status, 403)
+        self.assertEqual(req("GET", "/api/flow").status, 404)
+        # the settings are no part of the documents the dashboard polls
+        polled = "".join(req("GET", p).text for p in ("/api/config", "/api/status", "/api/valves"))
+        self.assertNotIn("gainPct", polled)
 
     def test_brake(self):
         d = device(proto=3)
@@ -658,11 +783,19 @@ class FlowScenario(unittest.TestCase):  # M26, what the dashboard's curve and St
         device(proto=3, scenarios=("flow",))
         vs = req("GET", "/api/valves").json["valves"]
         self.assertEqual((vs[0]["flow"]["state"], vs[0]["flow"]["targetLpm"]), ("held", 0.4))
-        self.assertAlmostEqual(vs[0]["flow"]["lpm"], 0.4, delta=0.01)
+        # the flow of a row is what the camera reads on the rotameter: near the target, not the target
+        self.assertAlmostEqual(vs[0]["flow"]["lpm"], 0.4 * 1.06, delta=0.01)
         self.assertEqual((vs[1]["flow"]["state"], vs[1]["flow"]["targetLpm"], vs[1]["pos"]), ("held", None, 30))
-        self.assertEqual((vs[2]["flow"]["state"], vs[2]["flow"]["counts"], vs[2]["flow"]["lpm"]),
-                         ("failed", None, None))
-        self.assertEqual(req("GET", "/api/valves/1/flow").json["refDelta"], 18)
+        self.assertGreater(vs[1]["flow"]["lpm"], 0)
+        # the camera reads on while the layer holds no position
+        self.assertEqual((vs[2]["flow"]["state"], vs[2]["flow"]["counts"]), ("failed", None))
+        self.assertGreater(vs[2]["flow"]["lpm"], 0)
+        # every way a row shows no number: a float past the scale, a camera without a reading, no camera
+        self.assertEqual((vs[3]["flow"].get("over"), "lpm" in vs[3]["flow"]), (True, False))
+        self.assertEqual((vs[5]["flow"]["state"], vs[5]["flow"]["lpm"]), ("held", None))
+        self.assertEqual(req("GET", "/api/valves/6/flow/camera").json["topic"], "fm/rotameters/6/flow")
+        self.assertEqual((vs[7]["flow"], req("GET", "/api/valves/8/flow/camera").json["topic"]), (Flow.OFF, ""))
+        self.assertIsNone(req("GET", "/api/valves/1/flow").json["refDelta"])
 
     def test_version_order_is_numeric(self):
         # "2.2.12" sorts below "2.2.8" as text: the layer of an STM 2.2.12 is not unsupported

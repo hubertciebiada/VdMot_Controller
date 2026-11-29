@@ -38,6 +38,10 @@ use vdm_esp_core::flow_layer::{
     encode_flow_lifts, encode_flow_points, keep_held_curves, FlowConfig, FLOW_BLOB_SIZE,
     FLOW_LIFT_BLOB_SIZE, FLOW_POINTS_BLOB_MAX, FLOW_V1_POINTS,
 };
+use vdm_esp_core::flow_reg::{
+    decode_camera_topics, decode_reg_params, encode_camera_topics, encode_reg_params, CameraTopics,
+    RegParams, CAMERA_BLOB_MAX, CAMERA_TOPIC_MAX, REG_BLOB_SIZE,
+};
 use vdm_esp_core::legacy_import::{import_legacy_config, ImportReport, LegacyNvsReader};
 
 use crate::boot_guard::FACTORY_RESET_KEEPS;
@@ -89,6 +93,12 @@ pub const KEY_FLOW_LIFT: &str = "flowlift";
 /// blob, the curves of more than 16 points (core `encode_flow_points`; Rust 2.2.15), only while
 /// there is one; an older version ignores it
 pub const KEY_FLOW_POINTS: &str = "flowpts";
+/// blob, the settings of the flow regulator (core `encode_reg_params`; Rust 2.2.16); an older
+/// version ignores it
+pub const KEY_FLOW_REG: &str = "flowreg";
+/// blob, the MQTT topics of the camera readings of the loops (core `encode_camera_topics`; Rust
+/// 2.2.16); an older version ignores it
+pub const KEY_FLOW_CAMERAS: &str = "flowcam";
 
 /// LittleFS file of the base config blob backup.
 pub const BACKUP_BASE: &str = "/sys/cfg.bak";
@@ -205,6 +215,17 @@ pub struct StorageShared {
     /// Rust 2.2.15: the valves (bit 0: valve 1) that keep 16 points of NVS `flow` the last load
     /// found no `flowpts` curve for (`decode_flow_points`), until a save changes their points
     flow_cut: AtomicU32,
+    /// Rust 2.2.16: the settings of the flow regulator (NVS `flowreg`) and their revision (+1 on
+    /// every publish; the stm thread follows it).
+    flow_reg: Mutex<RegParams>,
+    flow_reg_revision: AtomicU32,
+    /// Rust 2.2.16: the MQTT topics of the camera readings, one per valve (NVS `flowcam`, 1.2 KB),
+    /// and their revision (+1 on every publish; the mqtt thread follows it).
+    cameras: Mutex<Box<CameraTopics>>,
+    camera_revision: AtomicU32,
+    /// `cameras` holds what NVS holds (the load read the blob or found none, or a save or factory
+    /// reset wrote it): only then may a save write the whole table
+    cameras_loaded: AtomicBool,
 }
 
 impl Default for StorageShared {
@@ -232,6 +253,11 @@ impl StorageShared {
             flow_revision: AtomicU32::new(0),
             flow_loaded: AtomicBool::new(false),
             flow_cut: AtomicU32::new(0),
+            flow_reg: Mutex::new(RegParams::DEFAULT),
+            flow_reg_revision: AtomicU32::new(0),
+            cameras: Mutex::new(Box::default()),
+            camera_revision: AtomicU32::new(0),
+            cameras_loaded: AtomicBool::new(false),
         }
     }
 
@@ -304,6 +330,49 @@ impl StorageShared {
         let ok = f(&mut lock(&self.flow));
         self.flow_revision.fetch_add(1, Ordering::Relaxed);
         ok
+    }
+
+    /// +1 on every published set of regulator settings (the boot load, `save_flow_reg`, a
+    /// factory reset).
+    pub fn flow_reg_revision(&self) -> u32 {
+        self.flow_reg_revision.load(Ordering::Relaxed)
+    }
+
+    /// The settings of the flow regulator.
+    pub fn flow_reg(&self) -> RegParams {
+        *lock(&self.flow_reg)
+    }
+
+    /// Publishes `p` as the settings of the flow regulator: revision + 1.
+    fn set_flow_reg(&self, p: &RegParams) {
+        *lock(&self.flow_reg) = *p;
+        self.flow_reg_revision.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// +1 on every published table of camera topics (the boot load, `save_camera_topic`, a
+    /// factory reset).
+    pub fn camera_revision(&self) -> u32 {
+        self.camera_revision.load(Ordering::Relaxed)
+    }
+
+    /// The camera topics in RAM are what NVS holds (see `cameras_loaded`).
+    pub fn cameras_loaded(&self) -> bool {
+        self.cameras_loaded.load(Ordering::Relaxed)
+    }
+
+    /// Reads the MQTT topics of the camera readings under the lock without a copy.
+    pub fn with_camera_topics<R>(&self, f: impl FnOnce(&CameraTopics) -> R) -> R {
+        f(&lock(&self.cameras))
+    }
+
+    /// Rewrites the table of camera topics under the lock with `f` (a decode, a new topic) and
+    /// publishes it (revision + 1) when `f` returns true.
+    fn update_cameras(&self, f: impl FnOnce(&mut CameraTopics) -> bool) -> bool {
+        let changed = f(&mut lock(&self.cameras));
+        if changed {
+            self.camera_revision.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
     }
 
     /// LittleFS is mounted (C++ `fsReady()`).
@@ -398,6 +467,13 @@ fn read_flow_blobs(
                 .map(|_| load_bytes(ns, KEY_FLOW_POINTS, points));
             (n, n_points, 3)
         }
+    }
+}
+
+/// No camera on any loop, written in place: the table is 1.2 KB and never a value on a stack.
+fn clear_cameras(t: &mut CameraTopics) {
+    for valve in 0..VALVE_COUNT {
+        t.set(valve, b"");
     }
 }
 
@@ -872,6 +948,13 @@ impl<'a, N: Nvs, F: Fs, G: HeapGate, H: StorageHost> Storage<'a, N, F, G, H> {
         });
         self.shared.flow_loaded.store(erased, Ordering::Relaxed);
         self.shared.flow_cut.store(0, Ordering::Relaxed);
+        // ... and so did the settings of the flow regulator and the camera topics
+        self.shared.set_flow_reg(&RegParams::DEFAULT);
+        self.shared.update_cameras(|t| {
+            clear_cameras(t);
+            true
+        });
+        self.shared.cameras_loaded.store(erased, Ordering::Relaxed);
         ns.set_int(KEY_IMPORTED, NvsInt::U8, 1) && erased
     }
 
@@ -1022,6 +1105,107 @@ impl<'a, N: Nvs, F: Fs, G: HeapGate, H: StorageHost> Storage<'a, N, F, G, H> {
                 .fetch_and(!(1 << valve), Ordering::Relaxed);
         }
         saved
+    }
+
+    // ------------------------------------------------------------ flow regulator (Rust 2.2.16)
+
+    /// Boot: the settings of the flow regulator from NVS `flowreg`, published for the stm thread;
+    /// the defaults (the regulator off) without the key or with a blob that does not decode.
+    pub fn load_flow_reg(&self) {
+        let _cfg = self.cfg_lock();
+        let mut blob = [0u8; REG_BLOB_SIZE];
+        let n = self
+            .prefs()
+            .map_or(0, |ns| load_bytes(&ns, KEY_FLOW_REG, &mut blob));
+        let stored = decode_reg_params(blob.get(..n).unwrap_or_default());
+        self.shared
+            .set_flow_reg(&stored.unwrap_or(RegParams::DEFAULT));
+    }
+
+    /// `POST /api/flow/reg`: the settings of the flow regulator written to NVS `flowreg` and
+    /// published; false (nothing published) when NVS cannot be opened or the write fails.
+    pub fn save_flow_reg(&self, p: &RegParams) -> bool {
+        let _cfg = self.cfg_lock();
+        let mut blob = [0u8; REG_BLOB_SIZE];
+        encode_reg_params(p, &mut blob);
+        let written = self
+            .prefs()
+            .is_some_and(|mut ns| ns.set_blob(KEY_FLOW_REG, &blob));
+        if written {
+            self.shared.set_flow_reg(p);
+        }
+        written
+    }
+
+    /// Boot: the MQTT topics of the camera readings from NVS `flowcam`, published for the mqtt
+    /// thread; no topic without the key or with a blob that does not decode. Returns whether the
+    /// table is what NVS holds. It is not while a blob is there that could not be read (NVS not
+    /// open, no memory for its transient block): no topic is saved then until a load read the
+    /// blob, since a save writes the whole table.
+    pub fn load_camera_topics(&self) -> bool {
+        let _cfg = self.cfg_lock();
+        let ns = self.prefs();
+        let len = ns.as_ref().and_then(|ns| ns.blob_len(KEY_FLOW_CAMERAS));
+        let mut bytes = len.and_then(|n| try_bytes(&self.gate, n));
+        if let (Some(ns), Some(b)) = (ns.as_ref(), bytes.as_mut()) {
+            let n = load_bytes(ns, KEY_FLOW_CAMERAS, b);
+            b.truncate(n);
+        }
+        self.shared.update_cameras(|t| {
+            clear_cameras(t);
+            if let Some(b) = &bytes {
+                // in place: a bad blob leaves no topic
+                decode_camera_topics(b, t);
+            }
+            true
+        });
+        // a bad blob is as good as none: nothing in it could be lost to a save
+        let loaded = ns.is_some() && (len.is_none() || bytes.is_some());
+        self.shared.cameras_loaded.store(loaded, Ordering::Relaxed);
+        loaded
+    }
+
+    /// The camera topics in RAM are what NVS holds, else the load is tried again.
+    pub fn ensure_cameras_loaded(&self) -> bool {
+        self.shared.cameras_loaded() || self.load_camera_topics()
+    }
+
+    /// `POST /api/valves/{n}/flow/camera`: the MQTT topic of the camera reading of `valve`
+    /// (empty: none) put into the table, the whole table written to NVS `flowcam` and published;
+    /// false (nothing published, the table as it was) for a valve out of range, a topic the table
+    /// refuses (longer than 95 bytes, a wildcard), a table that is not what NVS holds
+    /// (`cameras_loaded`), no memory for the blob buffer or a failed write.
+    pub fn save_camera_topic(&self, valve: u8, topic: &[u8]) -> bool {
+        if !self.ensure_cameras_loaded() {
+            return false;
+        }
+        let _cfg = self.cfg_lock();
+        let Some(mut bytes) = try_bytes(&self.gate, CAMERA_BLOB_MAX) else {
+            return false;
+        };
+        let Ok(blob) = <&mut [u8; CAMERA_BLOB_MAX]>::try_from(&mut bytes[..]) else {
+            return false;
+        };
+        let Some(mut ns) = self.prefs() else {
+            return false;
+        };
+        self.shared.update_cameras(|t| {
+            let mut old = [0u8; CAMERA_TOPIC_MAX];
+            let old_len = t.get(valve).len();
+            if let Some(cell) = old.get_mut(..old_len) {
+                cell.copy_from_slice(t.get(valve));
+            }
+            if !t.set(valve, topic) {
+                return false;
+            }
+            let n = encode_camera_topics(t, blob);
+            let written = ns.set_blob(KEY_FLOW_CAMERAS, blob.get(..n).unwrap_or_default());
+            if !written {
+                // NVS holds the old table, and RAM does again
+                t.set(valve, old.get(..old_len).unwrap_or_default());
+            }
+            written
+        })
     }
 
     // ------------------------------------------------------------ NVS values

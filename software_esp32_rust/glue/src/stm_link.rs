@@ -23,6 +23,7 @@ use vdm_esp_core::config::Config;
 use vdm_esp_core::event_log::Event;
 use vdm_esp_core::failsafe::RegulatorInput;
 use vdm_esp_core::flow_layer::FlowConfig;
+use vdm_esp_core::flow_reg::{Reading, RegParams};
 use vdm_esp_core::lease_client::LeaseClientSnapshot;
 use vdm_esp_core::stm_codec::Profile;
 use vdm_esp_core::stm_flasher::{FlashImage, FlashTransport};
@@ -91,6 +92,13 @@ pub trait StmLinkHost {
     fn flow_revision(&mut self) -> u32;
     /// Rust 2.2.8: calls `f` with the flow configuration of every valve (under its lock).
     fn with_flow_config(&mut self, f: &mut dyn FnMut(&[FlowConfig; VALVE_COUNT as usize]));
+    /// Rust 2.2.16: the revision of the settings of the flow regulator (`StorageShared`).
+    fn flow_reg_revision(&mut self) -> u32;
+    /// Rust 2.2.16: the settings of the flow regulator.
+    fn flow_reg(&mut self) -> RegParams;
+    /// Rust 2.2.16: `MqttShared::take_flow_readings`, what the cameras read on the rotameters
+    /// since the last call: `f(valve, reading)` once per valve with a reading, its newest.
+    fn take_flow_readings(&mut self, f: &mut dyn FnMut(u8, Reading));
     /// C++ `storage::bootLoadSource()`.
     fn boot_load_source(&mut self) -> LoadSource;
     /// C++ `storage::configSavedSinceBoot()`.
@@ -242,6 +250,7 @@ pub struct StmLink<'a, P: Platform, H: StmLinkHost + Clone> {
     session: Box<Session<'a, P, H>>,
     cfg_revision: u32,
     flow_revision: u32,
+    flow_reg_revision: u32,
     last_second_ms: u32,
     watchdog: Option<P::Watchdog>,
 }
@@ -275,6 +284,7 @@ impl<'a, P: Platform, H: StmLinkHost + Clone> StmLink<'a, P, H> {
             session: new_session(port),
             cfg_revision: 0,
             flow_revision: 0,
+            flow_reg_revision: 0,
             last_second_ms: 0,
             watchdog: None,
         }
@@ -325,17 +335,45 @@ impl<'a, P: Platform, H: StmLinkHost + Clone> StmLink<'a, P, H> {
             .with_flow_config(&mut |c| session.apply_flow_config(c));
     }
 
+    /// The settings of the flow regulator into the session (Rust 2.2.16).
+    fn reload_flow_reg(&mut self) {
+        self.flow_reg_revision = self.host.flow_reg_revision();
+        let reg = self.host.flow_reg();
+        self.session.apply_flow_reg(&reg);
+    }
+
     /// The start of the thread (C++ the task's start): its watchdog, the config, then the
     /// session begins with the boot targets and the lease record of stm_service.
     pub fn start(&mut self, watchdog: P::Watchdog) {
         self.watchdog = Some(watchdog);
         self.reload_config();
         self.reload_flow_config();
+        self.reload_flow_reg();
         let start = self.clock.now_ms();
         let (targets, source) = self.host.boot_targets();
         let lease = self.host.boot_lease();
         self.session.begin(start, &targets, source, lease.as_ref());
         self.last_second_ms = start;
+    }
+
+    /// What changed outside the thread since the last pass, into the session: the config, the
+    /// flow configuration, the settings of the flow regulator, and what the cameras read on the
+    /// rotameters (Rust 2.2.16). Its own function: the frame of [`StmLink::pass`] stays below
+    /// the 1 KiB of design 2.4.
+    fn follow_host(&mut self, now_ms: u32) {
+        if self.host.config_revision() != self.cfg_revision {
+            self.reload_config();
+        }
+        if self.host.flow_revision() != self.flow_revision {
+            self.reload_flow_config();
+        }
+        if self.host.flow_reg_revision() != self.flow_reg_revision {
+            self.reload_flow_reg();
+        }
+        let session = &mut self.session;
+        self.host.take_flow_readings(&mut |valve, reading| {
+            session.flow_reading(valve, reading, now_ms);
+        });
     }
 
     /// At most [`READ_CHUNKS_PER_PASS`] reads of [`READ_CHUNK`] bytes into the session.
@@ -351,7 +389,8 @@ impl<'a, P: Platform, H: StmLinkHost + Clone> StmLink<'a, P, H> {
     }
 
     /// One pass of the thread; returns the delay before the next one ([`PASS_DELAY_MS`]):
-    /// 1. the watchdog, a changed config (the flow configuration too),
+    /// 1. the watchdog, a changed config (the flow configuration and the settings of the flow
+    ///    regulator too), what the cameras read since the last pass,
     /// 2. at most [`COMMANDS_PER_PASS`] commands into the session,
     /// 3. at most 512 UART bytes into the session, `poll`, the next request line onto the UART;
     ///    while flashing a flasher step instead,
@@ -363,12 +402,7 @@ impl<'a, P: Platform, H: StmLinkHost + Clone> StmLink<'a, P, H> {
             w.feed();
         }
         let now = self.clock.now_ms();
-        if self.host.config_revision() != self.cfg_revision {
-            self.reload_config();
-        }
-        if self.host.flow_revision() != self.flow_revision {
-            self.reload_flow_config();
-        }
+        self.follow_host(now);
         for _ in 0..COMMANDS_PER_PASS {
             let Some(cmd) = self.host.receive() else {
                 break;

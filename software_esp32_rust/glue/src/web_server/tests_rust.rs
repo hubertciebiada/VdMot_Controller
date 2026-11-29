@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use vdm_esp_core::common::ALL_VALVES;
 use vdm_esp_core::event_log::{EventCode, Severity};
 use vdm_esp_core::flow_layer::{FlowState, FlowView};
+use vdm_esp_core::flow_reg::Reading;
 use vdm_esp_core::json_api::HttpMethod;
 use vdm_esp_core::stm_flasher::FlashPhase;
 use vdm_esp_core::stm_types::StmCommandType;
@@ -1066,13 +1067,12 @@ fn flow_counts_need_a_running_layer_and_queue_the_command() {
         known: true,
         counts: 891,
         target_counts: 888,
-        flow_ml: 1012,
         pct: 37,
         last_valid: true,
         last_ms: 5684,
         last_peak: 123,
-        ref_delta: None,
         target_ml: Some(1250),
+        reading: Some(Reading::Flow(1012)),
     };
     rig.state().snapshot.valves[0].position = 37;
     let r = perform(&mut web, get("/api/valves"));
@@ -1083,6 +1083,17 @@ fn flow_counts_need_a_running_layer_and_queue_the_command() {
     )));
     assert!(t.contains(r#","pos":37,"#));
     assert_eq!(count_of(&t, FLOW_OFF), 11);
+    // `lpm` is what the camera reads (Rust 2.2.16): a float past the scale is no number, `over`
+    // stands in its place; a frame without a number or no reading at all is null.
+    rig.state().snapshot.flow[0].reading = Some(Reading::Over);
+    let t = text(&perform(&mut web, get("/api/valves")));
+    assert!(t.contains(r#""targetCounts":888,"over":true,"targetLpm":1.250,"#));
+    for none in [Some(Reading::Bad), None] {
+        rig.state().snapshot.flow[0].reading = none;
+        let t = text(&perform(&mut web, get("/api/valves")));
+        assert!(t.contains(r#""targetCounts":888,"lpm":null,"targetLpm":1.250,"#));
+        assert!(!t.contains("over"));
+    }
     // A full queue, a flash and a too-old STM refuse as every STM action.
     rig.state().submit_result = false;
     let r = perform(&mut web, counts(r#"{"counts":5}"#));
@@ -1396,4 +1407,195 @@ fn brake_sends_sbrak_with_an_attempt_and_answers_with_the_stm_reply() {
     let r = perform(&mut web, brake(r#"{"maxMs":1,"gapMs":1}"#));
     assert_eq!(r.status, 503);
     assert_eq!(rig.submitted().len(), 7);
+}
+
+// ---------------------------------------------------------------- the flow regulator (Rust 2.2.16)
+
+/// The settings of the flow regulator nobody changed.
+const REG_DEFAULT: &str = concat!(
+    r#"{"enabled":false,"gainPct":60,"deadbandLpm":0.100,"minStep":10,"maxStep":80,"#,
+    r#""playCounts":30,"settleS":45,"staleS":180,"parkCounts":75,"topCounts":100}"#
+);
+
+#[test]
+fn the_settings_of_the_flow_regulator_are_read_patched_saved_and_refused() {
+    let rig = Rig::started();
+    let st = rig.storage();
+    st.load_flow_reg(); // the boot load: nothing stored
+    let mut web = rig.web(&st);
+    let url = "/api/flow/reg";
+    let r = perform(&mut web, get(url));
+    assert_eq!(r.status, 200);
+    assert_eq!(text(&r), REG_DEFAULT);
+    // A patch: the members it names, saved to NVS and answered like the GET.
+    let before = st.shared().flow_reg_revision();
+    let patch = r#"{"enabled":true,"gainPct":40,"deadbandLpm":0.05}"#;
+    let r = perform(&mut web, api_post(url, patch));
+    assert_eq!(r.status, 200);
+    let patched = concat!(
+        r#"{"enabled":true,"gainPct":40,"deadbandLpm":0.050,"minStep":10,"maxStep":80,"#,
+        r#""playCounts":30,"settleS":45,"staleS":180,"parkCounts":75,"topCounts":100}"#
+    );
+    assert_eq!(text(&r), patched);
+    assert_eq!(st.shared().flow_reg_revision(), before + 1);
+    assert!(st.shared().flow_reg().enabled);
+    assert_eq!(rig.dev.nvs.get_blob("vdmrev", "flowreg").len(), 28);
+    assert_eq!(text(&perform(&mut web, get(url))), patched);
+    // A second patch keeps the members it does not name.
+    let r = perform(&mut web, api_post(url, r#"{"staleS":240}"#));
+    assert_eq!(r.status, 200);
+    assert!(text(&r).starts_with(r#"{"enabled":true,"gainPct":40,"#));
+    assert!(text(&r).contains(r#""settleS":45,"staleS":240,"#));
+    // Refusals, nothing changed.
+    let cases = [
+        ("{", "malformed", "malformed JSON"),
+        (r#"{"x":1}"#, "invalid", "unknown key"),
+        (r#"{"gainPct":9}"#, "out_of_range", "gainPct 10..100"),
+        (r#"{"enabled":1}"#, "out_of_range", "enabled true|false"),
+        (
+            r#"{"settleS":240}"#,
+            "out_of_range",
+            "staleS above settleS, at most 3600",
+        ),
+    ];
+    for (body, code, detail) in cases {
+        let r = perform(&mut web, api_post(url, body));
+        assert_eq!(r.status, 400, "{body}");
+        assert_eq!(text(&r), error_body(code, detail), "{body}");
+    }
+    assert_eq!(st.shared().flow_reg_revision(), before + 2);
+    assert_eq!(st.shared().flow_reg().stale_s, 240);
+    // The request guard of every POST, and the methods of the route.
+    let r = perform(&mut web, post(url, r#"{"enabled":false}"#));
+    assert_eq!(r.status, 403);
+    assert_eq!(text(&r), error_body("header_required", "X-VdMot: 1"));
+    let r = perform(&mut web, api_del(url));
+    assert_eq!(r.status, 405);
+    assert_eq!(text(&r), error_body("method_not_allowed", url));
+    assert!(st.shared().flow_reg().enabled);
+    // A failed write: 500, the settings as they were.
+    rig.dev.nvs.knobs().fail_set.insert("flowreg".to_string());
+    let r = perform(&mut web, api_post(url, r#"{"enabled":false}"#));
+    assert_eq!(r.status, 500);
+    assert_eq!(
+        text(&r),
+        error_body("nvs", "flow regulator settings not saved")
+    );
+    assert!(st.shared().flow_reg().enabled);
+    assert_eq!(st.shared().flow_reg_revision(), before + 2);
+    // Paths next to it are no routes.
+    for path in [
+        "/api/flow/reg/",
+        "/api/flow/regs",
+        "/api/flow",
+        "/api/flow/reg/x",
+    ] {
+        let r = perform(&mut web, get(path));
+        assert_eq!(r.status, 404, "{path}");
+        assert_eq!(text(&r), error_body("not_found", path), "{path}");
+    }
+}
+
+/// The rule of a camera topic, the detail of its refusals.
+const TOPIC_RULE: &str = "topic at most 95 bytes, no wildcard, no escape";
+
+#[test]
+fn the_camera_topic_of_a_valve_is_read_set_removed_and_refused() {
+    let rig = Rig::started();
+    let st = rig.storage();
+    assert!(st.load_camera_topics()); // the boot load: nothing stored
+    let mut web = rig.web(&st);
+    let topic_of = |valve: u8| st.shared().with_camera_topics(|t| t.get(valve).to_vec());
+    let url = "/api/valves/3/flow/camera";
+    let r = perform(&mut web, get(url));
+    assert_eq!(r.status, 200);
+    assert_eq!(text(&r), r#"{"valve":3,"topic":""}"#);
+    // A topic: saved to NVS, answered like the GET, a new revision for the mqtt thread.
+    let before = st.shared().camera_revision();
+    let r = perform(
+        &mut web,
+        api_post(url, r#"{"topic":"fm/rotameters/3/flow"}"#),
+    );
+    assert_eq!(r.status, 200);
+    let set = r#"{"valve":3,"topic":"fm/rotameters/3/flow"}"#;
+    assert_eq!(text(&r), set);
+    assert_eq!(text(&perform(&mut web, get(url))), set);
+    assert_eq!(st.shared().camera_revision(), before + 1);
+    assert_eq!(topic_of(2), b"fm/rotameters/3/flow");
+    assert!(rig.dev.nvs.has("vdmrev", "flowcam"));
+    // The other valves keep theirs: none, and the longest topic on the last valve.
+    let r = perform(&mut web, get("/api/valves/2/flow/camera"));
+    assert_eq!(text(&r), r#"{"valve":2,"topic":""}"#);
+    let longest = "t".repeat(95);
+    let last = "/api/valves/12/flow/camera";
+    let r = perform(
+        &mut web,
+        api_post(last, &format!(r#"{{"topic":"{longest}"}}"#)),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(text(&r), format!(r#"{{"valve":12,"topic":"{longest}"}}"#));
+    assert_eq!(topic_of(11), longest.as_bytes());
+    assert_eq!(topic_of(2), b"fm/rotameters/3/flow");
+    // Refusals, nothing changed: no JSON, an unknown member, a wildcard, an escape, a control
+    // byte, no string, no topic at all, 96 bytes.
+    let too_long = format!(r#"{{"topic":"{longest}t"}}"#);
+    let cases = [
+        ("{", "malformed", "malformed JSON"),
+        (r#"{"x":1}"#, "invalid", "unknown key"),
+        (r#"{"topic":"fm/+/flow"}"#, "out_of_range", TOPIC_RULE),
+        (r##"{"topic":"fm/#"}"##, "out_of_range", TOPIC_RULE),
+        (r#"{"topic":"fm\"x"}"#, "out_of_range", TOPIC_RULE),
+        ("{\"topic\":\"fm\u{1}x\"}", "out_of_range", TOPIC_RULE),
+        (r#"{"topic":7}"#, "out_of_range", TOPIC_RULE),
+        ("{}", "out_of_range", TOPIC_RULE),
+        (too_long.as_str(), "out_of_range", TOPIC_RULE),
+    ];
+    for (body, code, detail) in cases {
+        let r = perform(&mut web, api_post(url, body));
+        assert_eq!(r.status, 400, "{body}");
+        assert_eq!(text(&r), error_body(code, detail), "{body}");
+    }
+    assert_eq!(st.shared().camera_revision(), before + 2);
+    assert_eq!(topic_of(2), b"fm/rotameters/3/flow");
+    // The request guard of every POST, and the methods of the route.
+    let r = perform(&mut web, post(url, r#"{"topic":""}"#));
+    assert_eq!(r.status, 403);
+    assert_eq!(text(&r), error_body("header_required", "X-VdMot: 1"));
+    let r = perform(&mut web, api_del(url));
+    assert_eq!(r.status, 405);
+    assert_eq!(text(&r), error_body("method_not_allowed", url));
+    assert_eq!(topic_of(2), b"fm/rotameters/3/flow");
+    // A failed write: 500, the topic as it was.
+    rig.dev.nvs.knobs().fail_set.insert("flowcam".to_string());
+    let r = perform(&mut web, api_post(url, r#"{"topic":"x/y"}"#));
+    assert_eq!(r.status, 500);
+    assert_eq!(text(&r), error_body("nvs", "camera topic not saved"));
+    assert_eq!(topic_of(2), b"fm/rotameters/3/flow");
+    rig.dev.nvs.knobs().fail_set.clear();
+    // An empty topic takes the camera of the valve away.
+    let r = perform(&mut web, api_post(url, r#"{"topic":""}"#));
+    assert_eq!(r.status, 200);
+    assert_eq!(text(&r), r#"{"valve":3,"topic":""}"#);
+    assert_eq!(topic_of(2), b"");
+    assert_eq!(topic_of(11), longest.as_bytes());
+    assert_eq!(st.shared().camera_revision(), before + 3);
+    // Valves that do not exist and paths next to the route are no routes.
+    for path in [
+        "/api/valves/0/flow/camera",
+        "/api/valves/13/flow/camera",
+        "/api/valves/03/flow/camera",
+        "/api/valves/3/flow/camera/",
+        "/api/valves/3/flow/cameras",
+        "/api/valves/3/flow/target/camera",
+        "/api/valves/3/camera",
+        "/api/valves/camera",
+    ] {
+        let r = perform(&mut web, get(path));
+        assert_eq!(r.status, 404, "{path}");
+        assert_eq!(text(&r), error_body("not_found", path), "{path}");
+    }
+    // The topics and the settings are not in the document of the valves.
+    let t = text(&perform(&mut web, get("/api/valves")));
+    assert_eq!(count_of(&t, FLOW_OFF), 12);
+    assert!(!t.contains("topic") && !t.contains("camera") && !t.contains("gainPct"));
 }

@@ -526,6 +526,26 @@ fn body_refused(req: &mut dyn HttpRequest, h: &Head<'_>) -> bool {
     true
 }
 
+/// A route of the flow regulator (Rust 2.2.16). The route table of core does not hold these
+/// paths, so they are matched here, behind the guard and the body limits of every /api/* request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegRoute {
+    /// /api/flow/reg
+    Settings,
+    /// /api/valves/{n}/flow/camera, the valve 0-based
+    Camera(u8),
+}
+
+/// The route of the flow regulator at `path`; the valve number as core reads it on
+/// /api/valves/{n}/flow (1..12 without leading zeros).
+fn reg_route(path: &[u8]) -> Option<RegRoute> {
+    if path == b"/api/flow/reg" {
+        return Some(RegRoute::Settings);
+    }
+    let m = match_api_route(HttpMethod::Get, path.strip_suffix(b"/camera")?);
+    (m.route == ApiRoute::ValveFlow).then_some(RegRoute::Camera(m.valve))
+}
+
 // ---------------------------------------------------------------- JSON input
 
 /// C++ `parseBody`: the body as a JSON object, `None` when an error was answered (no body,
@@ -1449,7 +1469,25 @@ where
             ApiRoute::Files => self.files(req, w),
             ApiRoute::ImportReport => self.import_report(req, w),
             ApiRoute::ValveFlow => self.flow(req, w, m.valve),
+            ApiRoute::NotFound => self.api_reg(req, w, h, body),
             _ => self.api_valves(req, w, h, m, body),
+        }
+    }
+
+    /// The paths core's route table does not know: the routes of the flow regulator (GET and
+    /// POST; 405 for another method), 404 for the rest.
+    fn api_reg(&self, req: &mut dyn HttpRequest, w: &mut WorkSet, h: &Head<'_>, body: &[u8]) {
+        let Some(route) = reg_route(h.path) else {
+            return send_error(req, 404, "not_found", h.path);
+        };
+        match (route, h.method) {
+            (RegRoute::Settings, HttpMethod::Get) => self.flow_reg(req, w),
+            (RegRoute::Settings, HttpMethod::Post) => self.flow_reg_set(req, w, body),
+            (RegRoute::Camera(valve), HttpMethod::Get) => self.flow_camera(req, w, valve),
+            (RegRoute::Camera(valve), HttpMethod::Post) => {
+                self.flow_camera_set(req, w, valve, body);
+            }
+            _ => send_error(req, 405, "method_not_allowed", h.path),
         }
     }
 
@@ -1505,8 +1543,8 @@ where
         }
     }
 
-    /// The config, the system, MQTT, the network and the files; 405, and 404 for the rest
-    /// (NotFound; the uploads were served before).
+    /// The config, the system, MQTT, the network and the files; 405, and 404 for the rest (the
+    /// uploads were served before, NotFound went to `api_reg`).
     fn api_system(
         &self,
         req: &mut dyn HttpRequest,

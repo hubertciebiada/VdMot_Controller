@@ -563,8 +563,9 @@ fn api_twelve_full_valves_fit_a_response_slot() {
         c.name = full(b'"'); // worst-case escaping
         assert_eq!(c.name.len(), ITEM_NAME_MAX);
     }
-    // Rust 2.2.8: the longest flow block on every valve (counts at most 10000, the curve's
-    // flow at most 65.535 l/min, the STM's duration and peak at their type's maximum).
+    // Rust 2.2.8: the longest flow block on every valve (counts at most 10000, the STM's
+    // duration and peak at their type's maximum); Rust 2.2.16: the largest reading of the camera
+    // (a float past the scale is shorter: `"over":true`).
     let flow = crate::flow_layer::FlowView {
         enabled: true,
         qmax_ml: 2700,
@@ -572,13 +573,12 @@ fn api_twelve_full_valves_fit_a_response_slot() {
         known: true,
         counts: crate::flow_layer::FLOW_COUNTS_MAX,
         target_counts: crate::flow_layer::FLOW_COUNTS_MAX,
-        flow_ml: u32::from(u16::MAX),
         pct: 100,
         target_ml: Some(crate::flow_layer::FLOW_QMAX_MAX_ML),
+        reading: Some(crate::flow_reg::Reading::Flow(u16::MAX)),
         last_valid: true,
         last_ms: u32::MAX,
         last_peak: u16::MAX,
-        ref_delta: None,
     };
     let views: Vec<ValveView<'_>> = st
         .iter()
@@ -1582,6 +1582,7 @@ fn routes_of_the_flow_layer() {
 #[test]
 fn flow_json_of_a_valve_and_the_flow_document() {
     use crate::flow_layer::{FlowConfig, FlowPoint, FlowState, FlowView};
+    use crate::flow_reg::Reading;
     let mut buf = [0u8; 512];
     let held = FlowView {
         enabled: true,
@@ -1590,13 +1591,12 @@ fn flow_json_of_a_valve_and_the_flow_document() {
         known: true,
         counts: 891,
         target_counts: 888,
-        flow_ml: 1012,
         pct: 37,
         target_ml: Some(1250),
+        reading: Some(Reading::Flow(1012)),
         last_valid: true,
         last_ms: 5684,
         last_peak: 123,
-        ref_delta: Some(-24),
     };
     let mut jw = JsonWriter::new(&mut buf);
     write_flow_json(&mut jw, &held);
@@ -1608,13 +1608,13 @@ fn flow_json_of_a_valve_and_the_flow_document() {
             r#""lpm":1.012,"targetLpm":1.250,"ms":5684,"peak":12.3}"#
         )
     );
-    // Unknown after a positioning: the position is gone, the last move stays.
+    // Unknown after a positioning: the position is gone, the last move stays; no reading.
     let unknown = FlowView {
         state: FlowState::Unknown,
         known: false,
         counts: 0,
-        flow_ml: 0,
         pct: 0,
+        reading: None,
         ..held
     };
     let mut jw = JsonWriter::new(&mut buf);
@@ -1629,13 +1629,40 @@ fn flow_json_of_a_valve_and_the_flow_document() {
     let mut jw = JsonWriter::new(&mut buf);
     write_flow_json(&mut jw, &FlowView::default());
     assert_eq!(String::from_utf8_lossy(jw.as_bytes()), &FLOW_OFF[7..]);
-    // MQTT valves/<V>/flow: the state and the two flows, one line.
+    // The flow is what the camera reads, whatever the layer knows of the valve: the largest
+    // number, a float past the scale (`over` in the place of `lpm`), a frame without a number.
+    for (reading, lpm) in [
+        (
+            Reading::Flow(u16::MAX),
+            r#""targetCounts":888,"lpm":65.535,"targetLpm""#,
+        ),
+        (
+            Reading::Flow(0),
+            r#""targetCounts":888,"lpm":0.000,"targetLpm""#,
+        ),
+        (
+            Reading::Over,
+            r#""targetCounts":888,"over":true,"targetLpm""#,
+        ),
+        (Reading::Bad, r#""targetCounts":888,"lpm":null,"targetLpm""#),
+    ] {
+        let view = FlowView {
+            reading: Some(reading),
+            ..unknown
+        };
+        let mut jw = JsonWriter::new(&mut buf);
+        write_flow_json(&mut jw, &view);
+        let j = String::from_utf8_lossy(jw.as_bytes()).into_owned();
+        assert!(j.contains(lpm), "{j}");
+        assert_eq!(j.contains("over"), reading == Reading::Over);
+    }
+    // MQTT valves/<V>/flow: the state and the target, one line; no flow (Rust 2.2.16).
     let mut jw = JsonWriter::new(&mut buf);
     write_flow_state_json(&mut jw, &held);
     assert!(jw.complete());
     assert_eq!(
         String::from_utf8_lossy(jw.as_bytes()),
-        r#"{"state":"held","lpm":1.012,"targetLpm":1.250}"#
+        r#"{"state":"held","targetLpm":1.250}"#
     );
     let mut jw = JsonWriter::new(&mut buf);
     write_flow_state_json(
@@ -1648,7 +1675,7 @@ fn flow_json_of_a_valve_and_the_flow_document() {
     assert!(jw.complete());
     assert_eq!(
         String::from_utf8_lossy(jw.as_bytes()),
-        r#"{"state":"unknown","lpm":null,"targetLpm":null}"#
+        r#"{"state":"unknown","targetLpm":null}"#
     );
     // The document of GET /api/valves/{n}/flow.
     let mut c = FlowConfig {
@@ -1671,7 +1698,7 @@ fn flow_json_of_a_valve_and_the_flow_document() {
     assert!(j.starts_with(r#"{"valve":3,"config":{"enabled":true,"qmax":2.700,"#));
     assert!(j.contains(r#""points":[[630,0.000],[1180,2.600]]},"flow":{"enabled":true,"#));
     assert!(j.contains(r#""lpm":1.012,"targetLpm":1.250,"ms":5684,"#));
-    assert!(j.ends_with(r#""peak":12.3},"refDelta":-24,"curveCut":false}"#));
+    assert!(j.ends_with(r#""peak":12.3},"refDelta":null,"curveCut":false}"#));
     check_overflow(|jw| write_valve_flow_json(jw, 2, &c, &held, false), j.len());
     let mut jw = JsonWriter::new(&mut buf);
     assert!(write_valve_flow_json(&mut jw, 2, &c, &unknown, false));

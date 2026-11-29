@@ -363,8 +363,10 @@ The way back to the original firmware:
 The flow layer positions a valve by a measured curve of its loop, and the valve then takes its
 target in l/min or in % of its whole stroke. It is optional and off by default: a valve without it
 works as before. It needs ESP and STM from 2.2.8 on and a calibrated valve. The limits of the
-measurement are in the release notes. The firmware has no flow sensor: the l/min it shows is
-calculated from the curve.
+measurement are in the release notes. The firmware has no flow sensor: a target in l/min is a
+position on the curve, and from 2.2.16 on the flow it shows is what a camera on the manifold reads
+on the rotameter of the loop (7.5). From 2.2.16 on the layer also makes no move to an end stop:
+every move is a number of pulses from where the valve stands.
 
 The rules of every setting are in
 [API.md](../revamped/API.md#flow-layer-rust-228-stm-228). The tools need Python 3.10 and a checkout
@@ -397,7 +399,7 @@ with invented curves. Add to each entry:
 | Member | Meaning |
 |---|---|
 | `strokeCounts` | the counted open stroke of the valve from the closed end stop, required. `endstop_test.py` measures it (below) |
-| `refSide` | the end stop a positioning starts from: `open` or `closed` (default). The open end stop repeated better in the reference measurement |
+| `refSide` | up to 2.2.15 the end stop a positioning started from: `open` or `closed` (default). From 2.2.16 on it is stored and has no effect |
 | `qmax` | the highest flow a target in l/min asks for, 2.7 l/min by default |
 
 The stroke, as the median of `ruler` per valve:
@@ -427,7 +429,8 @@ curl -X POST -H 'X-VdMot: 1' -H 'Content-Type: application/json' \
   -d '{"enabled":true}' http://<device>/api/valves/<n>/flow
 ```
 
-The valve positions itself once. `{"enabled":false}` hands it back to the normal target delivery.
+The valve positions itself once: the STM drives it to `fallbackPct`, and one move takes it from
+there to its target. `{"enabled":false}` hands it back to the normal target delivery.
 
 `minIntervalS` is the least time between two positionings of a valve, 60 s by default and 0 to
 3600 s in the same `POST`. A new target waits for it, and the latest target wins. A target of 0 and
@@ -436,11 +439,50 @@ than the valve should move.
 
 ### 7.4 What the dashboard shows
 
-- Valves: a row shows the flow in l/min with its target and the position in % of the stroke, and
+- Valves: a row shows the flow in l/min that the camera reads (`> scale` while the float stands
+  past the scale, `–` without a reading) with the target and the position in % of the stroke, and
   its field sets l/min in steps of 0.1 up to `qmax`. A chip shows a valve that is not held:
   `positioning`, `position unknown`, `positioning failed`, or `needs STM 2.2.8` on an older STM.
-- An open row: the chart of the curve with the held position, and the stored settings.
+- An open row: the chart of the curve with the held position and the reading, and the stored
+  settings.
 - Stored: every curve, read only.
 
 Over MQTT the target goes to `valves/<V>/flow/set`, in Home Assistant to the number
 `valves_flowTarget_<R>` ([MQTT.md](../revamped/MQTT.md)).
+
+### 7.5 The flow regulator (2.2.16)
+
+A camera that reads the rotameters publishes the flow of each loop on MQTT, about once a minute:
+`{"lpm":1.25,"status":"ok"}`, `status` `over` for a float past the scale
+([MQTT.md](../revamped/MQTT.md) "Camera readings"). Name the topic of the loop of each valve; MQTT
+must be enabled:
+
+```sh
+curl -X POST -H 'X-VdMot: 1' -H 'Content-Type: application/json' \
+  -d '{"topic":"<topic of the loop>"}' http://<device>/api/valves/<n>/flow/camera
+```
+
+The row of the valve shows the reading within two minutes. Check that each valve shows the flow of
+its own loop: set one target and watch which reading follows. Then switch the regulator on:
+
+```sh
+curl -X POST -H 'X-VdMot: 1' -H 'Content-Type: application/json' \
+  -d '{"enabled":true}' http://<device>/api/flow/reg
+```
+
+A held valve with a target in l/min then makes one step per reading until the reading is the target
+within `deadbandLpm` (0.1 l/min by default). `GET /api/flow/reg` shows the settings;
+[API.md](../revamped/API.md#the-flow-regulator-rust-2216) has their rules. `{"enabled":false}`
+stops the steps: a target is one move by the curve again.
+
+After a power loss the layer takes each valve to stand at the position of its stored target and
+sends no valve to an end stop. A valve whose position nobody knows (a calibration that was
+stopped) shows `positioning failed`: calibrate it.
+
+Updating from 2.2.15 with the layer in use: upload the ESP image while every valve of the layer
+shows `held`. No valve moves at the update. A valve at a target keeps its place on the curve. A
+closed valve stands at the closed end stop, and its next opening counts from there. On a curve that
+ran with `refSide` `open` that position is off by the opening stroke of the valve minus
+`strokeCounts`, tens to a few hundred pulses in either direction, until the regulator corrects the
+flow; the same holds for every valve after a calibration of the STM (the release notes, "Known
+limits").

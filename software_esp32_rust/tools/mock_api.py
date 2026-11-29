@@ -246,6 +246,9 @@ class Device:
         self.link = "up"
         self.images: dict[str, dict] = {}
         self.flash: dict = {"phase": "idle"}
+        # the settings of the flow regulator (Rust 2.2.16, /api/flow/reg): not a part of the config
+        self.flow_reg = {"enabled": False, "gainPct": 60, "deadbandLpm": 0.1, "minStep": 10, "maxStep": 80,
+                         "playCounts": 30, "settleS": 45, "staleS": 180, "parkCounts": 75, "topCounts": 100}
         self.motor = {"lowC": 17, "highC": 17, "startOnPower": 30, "noOfMinCount": 100, "maxCalReps": 2}
         self.learn = 0
         self.cfg_rev = 1
@@ -300,7 +303,11 @@ class Device:
                                          "refSide": "closed", "strokeCounts": 0, "preClose": False,
                                          # Rust 2.2.14 (R2); the simulation below ignores the lift
                                          "liftCounts": 0, "floorCounts": 0, "points": []},
-                                "flowCounts": None, "flowTarget": None})
+                                "flowCounts": None, "flowTarget": None,
+                                # Rust 2.2.16: the MQTT topic of the camera on the rotameter of the loop
+                                # (empty: none) and what it read last: l/min, "over" while the float
+                                # stands past the scale, None without a reading
+                                "camera": "", "reading": None})
         for i, (name, blocked) in enumerate(STATIONS[self.station]):
             v = self.valves[i]
             self.config["valves"][i].update(name=name, active=True)
@@ -338,7 +345,9 @@ class Device:
 
     def _flow_station(self, active):
         """Scenario flow: made-up curves on the active valves, the last one without a curve. A flow
-        target on most of them, a target in % on the second, a failed positioning on the third."""
+        target on most of them, a target in % on the second, a failed positioning on the third. A camera
+        reads the rotameter of each of these loops: the float of the fourth stands past the scale, the
+        camera of the sixth has no reading."""
         for i in range(active - 1):
             v = self.valves[i]
             start, top = 560 + 43 * i, 2.3 + 0.07 * i
@@ -351,7 +360,10 @@ class Device:
                 self.flow_counts(v["flow"], v["flowTarget"])
             v["target"] = self.stroke_pct(v["flow"], v["flowCounts"])
             v["flowFailed"] = i == 2
-            v["refDelta"] = 18 + i
+            v["camera"] = f"fm/rotameters/{i + 1}/flow"
+            self.rotameter(v)
+            if i in (3, 5):
+                v["reading"] = "over" if i == 3 else None
 
     def _history(self):
         t0 = self.boot_wall
@@ -780,27 +792,100 @@ class Device:
         return min(100, (counts * 100 + stroke // 2) // stroke) if stroke else 0
 
     def flow_view(self, v):
-        """The `flow` member of a valve: off, unsupported below STM 2.2.8, else held at the last position."""
+        """The `flow` member of a valve: off, unsupported below STM 2.2.8, else held at the last position.
+        `lpm` is what the camera reads on the rotameter of the loop (Rust 2.2.16), with or without the
+        layer: None without a reading, and while the float stands past the scale `"over": true` takes
+        its place. The controller measures no flow itself: the curve of a valve says where to move."""
         f = v["flow"]
+        read = v["reading"] if v["camera"] else None
+
+        def view(enabled, state, counts, target_counts, target_lpm, ms, peak):
+            return {"enabled": enabled, "state": state, "counts": counts, "targetCounts": target_counts,
+                    **({"over": True} if read == "over" else {"lpm": read}),
+                    "targetLpm": target_lpm, "ms": ms, "peak": peak}
+
         if not f["enabled"]:
-            return {"enabled": False, "state": "off", "counts": None, "targetCounts": 0, "lpm": None,
-                    "targetLpm": None, "ms": None, "peak": None}
+            return view(False, "off", None, 0, None, None, None)
         m = re.match(r"(\d+)\.(\d+)\.(\d+)", self.stm_version)
         if self.proto < 3 or not m or tuple(int(x) for x in m.groups()) < (2, 2, 8):
-            return {"enabled": True, "state": "unsupported", "counts": None, "targetCounts": 0, "lpm": None,
-                    "targetLpm": None, "ms": None, "peak": None}
+            return view(True, "unsupported", None, 0, None, None, None)
         counts = v["flowCounts"]
         if counts is None or v.get("flowFailed"):
-            return {"enabled": True, "state": "failed" if v.get("flowFailed") else "unknown", "counts": None,
-                    "targetCounts": counts or 0, "lpm": None, "targetLpm": v["flowTarget"], "ms": None, "peak": None}
-        lpm = self.flow_lpm(f, counts)
-        return {"enabled": True, "state": "held", "counts": counts, "targetCounts": counts, "lpm": round(lpm, 3),
-                "targetLpm": v["flowTarget"], "ms": counts * 7, "peak": 12.3}
+            return view(True, "failed" if v.get("flowFailed") else "unknown", None, counts or 0,
+                        v["flowTarget"], None, None)
+        return view(True, "held", counts, counts, v["flowTarget"], counts * 7, 12.3)
+
+    def rotameter(self, v):
+        """After a move the camera of a valve reads its rotameter again. The mock has no water: its
+        loop flows what the curve gives at the held position and 6 % more (a real loop is off its
+        curve), and the camera reads that; nothing without a held position. A float past the scale
+        stays there."""
+        if v["camera"] and v["reading"] != "over":
+            counts = v["flowCounts"]
+            v["reading"] = None if counts is None else round(self.flow_lpm(v["flow"], counts) * 1.06, 3)
 
     def flow_document(self, i, v):
-        """GET and POST /api/valves/{n}/flow."""
-        return {"valve": i + 1, "config": v["flow"], "flow": self.flow_view(v), "refDelta": v.get("refDelta"),
+        """GET and POST /api/valves/{n}/flow. `refDelta` was a measure of the moves to the open end stop,
+        which the firmware no longer makes (Rust 2.2.16): always None."""
+        return {"valve": i + 1, "config": v["flow"], "flow": self.flow_view(v), "refDelta": None,
                 "curveCut": False}
+
+    # ------------------------------------------------------------ the flow regulator (Rust 2.2.16)
+
+    def flow_reg_patch(self, doc):
+        """POST /api/flow/reg: applies a patch of the settings of the regulator; returns an error or None.
+        The firmware's rules: every member of the body by its own type first, then the settings as a
+        whole in the order of the rules below."""
+        whole = {"gainPct": "gainPct 10..100", "minStep": "minStep 1..1000", "maxStep": "maxStep minStep..1000",
+                 "playCounts": "playCounts 0..1000", "settleS": "settleS 0..600",
+                 "staleS": "staleS above settleS, at most 3600", "parkCounts": "parkCounts 0..1000",
+                 "topCounts": "topCounts 0..1000"}
+        new = dict(self.flow_reg)
+        for key, x in doc.items():
+            if key == "enabled":
+                if not isinstance(x, bool):
+                    return "out_of_range", "enabled true|false"
+            elif key == "deadbandLpm":
+                # a plain number with at most three decimals
+                if not self.number(x) or not 0 <= x <= 65.535 or abs(x * 1000 - round(x * 1000)) > 1e-6:
+                    return "out_of_range", "deadbandLpm 0..1"
+            elif key in whole:
+                if not self.integer(x) or not 0 <= x <= (255 if key == "gainPct" else 65535):
+                    return "out_of_range", whole[key]
+            else:
+                return "invalid", "unknown key"
+            new[key] = x
+        rules = [("gainPct", 10 <= new["gainPct"] <= 100), ("deadbandLpm", new["deadbandLpm"] <= 1),
+                 ("minStep", 1 <= new["minStep"] <= 1000), ("maxStep", new["minStep"] <= new["maxStep"] <= 1000),
+                 ("playCounts", new["playCounts"] <= 1000), ("settleS", new["settleS"] <= 600),
+                 ("staleS", new["settleS"] < new["staleS"] <= 3600), ("parkCounts", new["parkCounts"] <= 1000),
+                 ("topCounts", new["topCounts"] <= 1000)]
+        for key, ok in rules:
+            if not ok:
+                return "out_of_range", whole.get(key, "deadbandLpm 0..1")
+        self.flow_reg = new
+        return None
+
+    @staticmethod
+    def camera_topic_error(doc, raw):
+        """POST /api/valves/{n}/flow/camera: the error of a body `{"topic":"..."}`, or None. A topic is
+        at most 95 bytes, holds no wildcard (one topic is one loop) and is written without a JSON
+        escape."""
+        rule = "out_of_range", "topic at most 95 bytes, no wildcard, no escape"
+        for key, x in doc.items():
+            if key != "topic":
+                return "invalid", "unknown key"
+            if not isinstance(x, str):
+                return rule
+        topic = doc.get("topic")
+        if topic is None or b"\\" in raw or len(topic.encode()) > 95 or "+" in topic or "#" in topic:
+            return rule
+        return None
+
+    @staticmethod
+    def camera_document(i, v):
+        """GET and POST /api/valves/{n}/flow/camera."""
+        return {"valve": i + 1, "topic": v["camera"]}
 
     @staticmethod
     def flow_target_counts(cfg, pct):
@@ -1214,6 +1299,7 @@ class Device:
         v["target"], v["src"], v["flowTarget"] = self.stroke_pct(cfg, counts), "web", lpm
         self.event(400, valve=i, a1=v["target"], a2=2)
         v["flowCounts"] = counts
+        self.rotameter(v)
         v["sync"] = "synced"
         return counts
 
@@ -1225,6 +1311,7 @@ class Device:
         if v["flow"]["enabled"] and self.flow_view(v)["state"] != "unsupported":
             # the flow layer positions the valve itself; the STM target stays the fallback
             v["flowCounts"] = self.flow_target_counts(v["flow"], t)
+            self.rotameter(v)
             v["sync"] = "synced"
             self.event(416, valve=i, a1=v["flowCounts"], a2=t)
             return
@@ -1327,6 +1414,7 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             self.error(413, "too_large", "body")
             return None
+        self.raw_json = raw  # for a rule on how the body is written (the topic of a camera)
         if not raw:
             return {}
         try:
@@ -1479,11 +1567,12 @@ class Handler(BaseHTTPRequestHandler):
              "/api/system/factory-reset": "POST", "/api/mqtt/reconnect": "POST", "/api/mqtt/discovery": "POST",
              "/api/valves/calibrate": "POST", "/api/valves/assembly": "POST", "/api/valves/detect": "POST",
              "/api/sensors/scan": "POST", "/api/valves/stop": "POST", "/api/stm/safe-mode/leave": "POST",
-             "/api/system/network/confirm": "POST", "/api/system/network/revert": "POST"}
+             "/api/system/network/confirm": "POST", "/api/system/network/revert": "POST",
+             "/api/flow/reg": ("GET", "POST")}
 
     def dispatch(self, method, path, q):
         d = self.dev
-        m = re.fullmatch(r"/api/valves/([1-9]|1[0-2])/([a-z-]+(?:/counts|/target)?)", path)
+        m = re.fullmatch(r"/api/valves/([1-9]|1[0-2])/([a-z-]+(?:/counts|/target|/camera)?)", path)
         if m:
             return self.valve_route(method, int(m.group(1)) - 1, m.group(2))
         known = self.KNOWN.get(path)
@@ -1523,6 +1612,8 @@ class Handler(BaseHTTPRequestHandler):
                 if d.import_report is None:
                     return self.error(404, "not_found", "no import report")
                 return self.send_json(200, d.import_report)
+            if path == "/api/flow/reg":
+                return self.send_json(200, d.flow_reg)
         if method == "DELETE":
             if path == "/api/import-report":
                 if d.import_report is None:
@@ -1561,6 +1652,11 @@ class Handler(BaseHTTPRequestHandler):
         if doc is None:
             return
         active = [i for i in range(12) if d.config["valves"][i]["active"]]
+        if path == "/api/flow/reg":
+            err = d.flow_reg_patch(doc)
+            if err:
+                return self.error(400, err[0], err[1])
+            return self.send_json(200, d.flow_reg)
         if path == "/api/config":
             dry = q.get("dryRun")
             if dry is not None and dry != ["1"]:
@@ -1654,7 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
         v = d.valves[i]
         routes = {"target": "POST", "calibrate": "POST", "assembly": "POST", "service-move": "POST",
                   "sensors": "POST", "profile": ("GET", "POST"), "stop": "POST", "flow": ("GET", "POST"),
-                  "flow/counts": "POST", "flow/target": "POST", "brake": "POST"}
+                  "flow/counts": "POST", "flow/target": "POST", "flow/camera": ("GET", "POST"), "brake": "POST"}
         if what not in routes:
             self.drain()
             return self.error(404, "not_found", self.path)
@@ -1667,6 +1763,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"valve": i + 1, "count": len(v["profile"]), "samples": v["profile"]})
         if what == "flow" and method == "GET":
             return self.send_json(200, d.flow_document(i, v))
+        if what == "flow/camera" and method == "GET":
+            return self.send_json(200, d.camera_document(i, v))
         doc = self.json_body()
         if doc is None:
             return
@@ -1681,7 +1779,16 @@ class Handler(BaseHTTPRequestHandler):
                 d.set_flow_target(i, v["flowTarget"])  # the % of the new curve
             if not v["flow"]["enabled"]:
                 v["flowCounts"] = None
+            d.rotameter(v)
             return self.send_json(200, d.flow_document(i, v))
+        if what == "flow/camera":
+            # the camera of the loop from now on (empty: none): it reads once the valve holds a position
+            err = d.camera_topic_error(doc, self.raw_json)
+            if err:
+                return self.error(400, err[0], err[1])
+            v["camera"], v["reading"] = doc["topic"], None
+            d.rotameter(v)
+            return self.send_json(200, d.camera_document(i, v))
         if what == "flow/counts":
             if self.stm_refused():
                 return
@@ -1696,6 +1803,7 @@ class Handler(BaseHTTPRequestHandler):
             if d.queue_full():
                 return self.error(503, "queue_full", "STM command queue full")
             v["flowCounts"] = n
+            d.rotameter(v)
             return self.accepted()
         if what == "flow/target":
             # a target in l/min through the curve: above qmax it is clipped

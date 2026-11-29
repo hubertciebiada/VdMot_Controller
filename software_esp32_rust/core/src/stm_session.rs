@@ -27,6 +27,7 @@ use crate::failsafe::{
 use crate::flow_layer::{
     flow_target, FlowConfig, FlowInputs, FlowLayer, FlowOutcome, FlowRequest, FlowState, Served,
 };
+use crate::flow_reg::{Reading, RegParams};
 use crate::health_monitor::{HealthMonitor, MAX_EVENTS_PER_UPDATE};
 use crate::lease_client::{effective_lease_config, LeaseClient, LeaseClientSnapshot};
 use crate::line_assembler::{LineAssembler, STM_MAX_LINE_LEN};
@@ -384,6 +385,17 @@ impl<P: StmSessionPort> StmSession<P> {
         self.dirty = true;
     }
 
+    /// The settings of the flow regulator (Rust 2.2.16; initially and whenever they changed).
+    pub fn apply_flow_reg(&mut self, reg: &RegParams) {
+        self.flow.set_reg(reg);
+    }
+
+    /// What the camera read on the rotameter of the loop of `valve` (Rust 2.2.16), as it came
+    /// over MQTT: the regulator of the flow layer makes its next step from it.
+    pub fn flow_reading(&mut self, valve: u8, reading: Reading, now_ms: u32) {
+        self.flow.set_reading(valve, reading, now_ms);
+    }
+
     /// A target in l/min on `valve` through its curve; false without the layer, whose curve it
     /// needs, or when the model refuses it.
     fn set_flow_target(&mut self, valve: u8, ml: u16, source: TargetSource, now_ms: u32) -> bool {
@@ -662,10 +674,7 @@ impl<P: StmSessionPort> StmSession<P> {
             }
             StmCommandType::FlowCounts => {
                 let desired = Served::of(self.model.valve(c.valve));
-                if self
-                    .flow
-                    .position_counts(c.valve, c.counts, desired, now_ms)
-                {
+                if self.flow.position_counts(c.valve, c.counts, desired) {
                     self.dirty = true;
                 }
             }

@@ -164,7 +164,6 @@ fn valve_publish_key_moves_with_the_valve_and_with_what_the_flow_topic_shows() {
         enabled: true,
         state: FlowState::Held,
         known: true,
-        flow_ml: 1000,
         target_ml: Some(1000),
         ..FlowView::default()
     };
@@ -173,14 +172,6 @@ fn valve_publish_key_moves_with_the_valve_and_with_what_the_flow_topic_shows() {
     let changes = [
         FlowView {
             state: FlowState::Positioning,
-            ..held
-        },
-        FlowView {
-            known: false,
-            ..held
-        },
-        FlowView {
-            flow_ml: 1001,
             ..held
         },
         FlowView {
@@ -207,6 +198,8 @@ fn valve_publish_key_moves_with_the_valve_and_with_what_the_flow_topic_shows() {
     assert_ne!(valve_publish_key(&v, &none), valve_publish_key(&v, &zero));
     // What the topic does not show moves nothing.
     let same = FlowView {
+        known: false,
+        reading: Some(crate::flow_reg::Reading::Flow(1001)),
         counts: 7,
         target_counts: 8,
         pct: 9,

@@ -2,21 +2,27 @@
 //! a small part of the stroke, so the layer positions a valve with a measured curve itself with
 //! service moves and asks the STM to keep that position (`skeep`); the STM's own target of such a
 //! valve is the fallback position it drives to when the hold is lost. A target is a percentage of
-//! the stroke of the valve, `strokeCounts`, or, Rust 2.2.10, a flow in l/min through the curve. The
-//! first positioning goes through a reference end stop (P1: a move to the end stop, one move of the
-//! pulses away from it); a held valve reaches a new target with one move. With `liftCounts` (R2,
-//! Rust 2.2.14: the open reference and a floor) every positioning goes through the open end stop
-//! and ends with an opening move of the lift from below the target. Hardware-free: the
-//! per-valve configuration with its NVS blobs and JSON forms, the curve mapping both ways and the
-//! positioning state machine that hands requests to the session and reads the valve model. Owned
-//! by [`crate::stm_session::StmSession`].
+//! the stroke of the valve, `strokeCounts`, or, Rust 2.2.10, a flow in l/min through the curve.
+//!
+//! Rust 2.2.16: no move of the layer goes to an end stop. Every move is a number of pulses from
+//! where the valve is believed to stand, a position the layer counts on from move to move, and a
+//! closed valve stands at its park position below the seat of the insert. With a camera on the
+//! rotameter of the loop ([`crate::flow_reg`]) the layer regulates: each reading makes a step
+//! towards the target. Only the rising part of the curve changes the flow, so the layer never
+//! moves a valve outside it: below the seat it parks, above the top of the curve it stops.
+//!
+//! Hardware-free: the per-valve configuration with its NVS blobs and JSON forms, the curve mapping
+//! both ways and the positioning state machine that hands requests to the session and reads the
+//! valve model. Owned by [`crate::stm_session::StmSession`].
 
-use crate::common::{elapsed_ms, fmt_fit, parse_uint, VALVE_COUNT};
+use crate::common::{elapsed_ms, parse_uint, VALVE_COUNT};
 use crate::config::crc32;
 use crate::event_log::{event_default_severity, make_event, Event, EventCode};
+use crate::flow_reg::{park_counts, regulate, Reading, RegInput, RegParams, RegState};
 use crate::json_writer::JsonWriter;
 use crate::stm_codec::{
-    stop_reason_name, MoveDir, StopReason, STM_FLAG_FS_LEASE, STM_FLAG_SVC_HOLD, STM_FLAG_SVC_KEEP,
+    stop_reason_name, MoveDir, MoveResult, StopReason, STM_FLAG_FS_LEASE, STM_FLAG_NEEDS_REF,
+    STM_FLAG_SVC_HOLD, STM_FLAG_SVC_KEEP,
 };
 use crate::valve_model::{TargetSource, ValveModel, ValveState};
 
@@ -46,15 +52,10 @@ pub const FLOW_GAIN_MAX_MILLI: u16 = 10000;
 /// Current bounds of the moves (the svmov range).
 pub const FLOW_MA_MIN: u8 = 5;
 pub const FLOW_MA_MAX: u8 = 60;
-/// Pulses of the lift (R2): 0 or [`LIFT_MIN`] .. 1000.
+/// Pulses of the lift (R2 of 2.2.14, not applied since 2.2.16): 0 or [`LIFT_MIN`] .. 1000.
 pub const FLOW_LIFT_MAX: u16 = 1000;
-/// The least lift, and the least lift of a flow or % target above `floorCounts`: the hysteresis
-/// loop of the inserts is 40..55 pulses wide, and an opening move shorter than it leaves the
-/// valve inside the loop.
+/// The least lift a configuration may hold.
 pub const LIFT_MIN: u16 = 60;
-/// R2: a new target at most this many pulses from the target a held valve was positioned to is
-/// served where the valve stands, without a move.
-pub const LIFT_SAME_COUNTS: u16 = 2;
 
 /// The end stop the curve counts from.
 #[repr(u8)]
@@ -114,22 +115,19 @@ pub struct FlowConfig {
     pub offset: i16,
     /// x 1000: the curve counts are multiplied by it before the offset
     pub gain_milli: u16,
-    /// the end stop the positioning starts from (the curve always counts from the closed one)
+    /// the end stop a positioning started from before 2.2.16; kept in the configuration, not
+    /// applied: no move goes to an end stop (the curve always counts from the closed one)
     pub ref_side: RefSide,
     /// the counted open stroke from the closed end stop in pulses, a constant of the curve: 100 %
-    /// of a target; with the open reference the final closing move is this minus the target counts
+    /// of a target
     pub stroke_counts: u16,
-    /// closed reference: a warm-up of the end stop (close, open 300, close) before the final
-    /// move
+    /// the warm-up of the closed end stop of the versions before 2.2.16; kept, not applied
     pub pre_close: bool,
-    /// R2 (Rust 2.2.14, the open reference and a floor): the final closing move stops this many
-    /// pulses below the target and an opening move of them ends the positioning, so the valve
-    /// stands on the opening branch of the insert's hysteresis; 0: no lift (R1, and a held valve
-    /// reaches a new target with one move)
+    /// the lift of R2 (Rust 2.2.14); kept, not applied since 2.2.16
     pub lift_counts: u16,
     /// the seat of the insert plus a margin, corrected pulses from the closed end stop (the scale
-    /// of the target counts), below the stroke: the closing move of R2 does not go below it; 0:
-    /// unknown (no lift then)
+    /// of the target counts), below the stroke: a closed valve parks `parkCounts` below it, and a
+    /// loop with water that shows no flow has its valve at or below it; 0: unknown
     pub floor_counts: u16,
     /// points in use (0 or [`FLOW_POINTS_MIN`]..[`FLOW_POINTS_MAX`])
     pub count: u8,
@@ -167,25 +165,16 @@ impl FlowConfig {
         self.points.get(..n).unwrap_or_default()
     }
 
-    /// The members that change where a target lands or on which branch of the hysteresis: a
-    /// change repositions the valve. The points in use only: the cells behind them are not
-    /// stored beyond the 16 of NVS `flow`.
-    fn curve_key(&self) -> (u16, i16, u16, RefSide, u16, [u16; 2], &[FlowPoint]) {
+    /// The members that change where a target lands: a change repositions the valve. The points
+    /// in use only: the cells behind them are not stored beyond the 16 of NVS `flow`.
+    fn curve_key(&self) -> (u16, i16, u16, [u16; 2], &[FlowPoint]) {
         (
             self.qmax_ml,
             self.offset,
             self.gain_milli,
-            self.ref_side,
-            self.stroke_counts,
-            [self.lift_counts, self.floor_counts],
+            [self.stroke_counts, self.floor_counts],
             self.points(),
         )
-    }
-
-    /// R2 runs on the valve: a lift, which [`validate_flow_config`] allows with the open
-    /// reference and a floor only.
-    fn lifts(&self) -> bool {
-        self.lift_counts > 0
     }
 }
 
@@ -229,6 +218,19 @@ pub enum FlowError {
     LiftRefSide = 21,
     /// a lift without a floor
     LiftFloor = 22,
+    /// `POST /api/flow/reg`
+    RegEnabled = 23,
+    RegGain = 24,
+    RegDeadband = 25,
+    RegMinStep = 26,
+    RegMaxStep = 27,
+    RegPlay = 28,
+    RegSettle = 29,
+    RegStale = 30,
+    RegPark = 31,
+    RegTop = 32,
+    /// `POST /api/valves/{n}/flow/camera`
+    CameraTopic = 33,
 }
 
 /// The API detail of an error.
@@ -257,6 +259,17 @@ pub fn flow_error_text(e: FlowError) -> &'static str {
         FlowError::FloorCounts => "floorCounts 0..10000, below strokeCounts",
         FlowError::LiftRefSide => "liftCounts above 0 needs refSide open",
         FlowError::LiftFloor => "liftCounts above 0 needs floorCounts above 0",
+        FlowError::RegEnabled => "enabled true|false",
+        FlowError::RegGain => "gainPct 10..100",
+        FlowError::RegDeadband => "deadbandLpm 0..1",
+        FlowError::RegMinStep => "minStep 1..1000",
+        FlowError::RegMaxStep => "maxStep minStep..1000",
+        FlowError::RegPlay => "playCounts 0..1000",
+        FlowError::RegSettle => "settleS 0..600",
+        FlowError::RegStale => "staleS above settleS, at most 3600",
+        FlowError::RegPark => "parkCounts 0..1000",
+        FlowError::RegTop => "topCounts 0..1000",
+        FlowError::CameraTopic => "topic at most 95 bytes, no wildcard, no escape",
     }
 }
 
@@ -420,37 +433,13 @@ pub fn stroke_pct(c: &FlowConfig, counts: u16) -> u8 {
     scaled.checked_div(stroke).unwrap_or(0).min(100) as u8
 }
 
-/// The position of a flow target: round(offset + gain x curve counts), 1..10000, the flow at most
-/// qmax, with R2 at least the lowest position of a lift ([`floor_clamp`]); 0 for no flow (closed:
-/// a close to the end stop alone, whatever the reference side).
+/// The position of a flow on the curve: round(offset + gain x curve counts), 1..10000, the flow at
+/// most qmax; 0 for no flow.
 pub fn flow_counts(c: &FlowConfig, flow_ml: u32) -> u16 {
-    floor_clamp(c, curve_position(c, flow_ml))
-}
-
-/// [`flow_counts`] without the floor.
-fn curve_position(c: &FlowConfig, flow_ml: u32) -> u16 {
     if flow_ml == 0 {
         return 0;
     }
     corrected_counts(c, curve_counts(c, flow_ml.min(u32::from(c.qmax_ml))))
-}
-
-/// A flow or % target at `counts` with R2: below `floorCounts` + [`LIFT_MIN`] it is that
-/// position, the lowest a lift of [`LIFT_MIN`] reaches from above the seat. Closed and a valve
-/// without R2 keep `counts`.
-fn floor_clamp(c: &FlowConfig, counts: u16) -> u16 {
-    if c.lifts() && counts > 0 {
-        counts.max(c.floor_counts.saturating_add(LIFT_MIN).min(FLOW_COUNTS_MAX))
-    } else {
-        counts
-    }
-}
-
-/// The lift of the final closing move of the open reference to `counts`: `liftCounts`, at most
-/// the pulses above `floorCounts`; 0 (R1) without a lift. A target of 0 or at the open end stop
-/// has no final move.
-fn lift_of(c: &FlowConfig, counts: u16) -> u16 {
-    c.lift_counts.min(counts.saturating_sub(c.floor_counts))
 }
 
 /// The flow the layer estimates at `counts` corrected pulses (ml/min); 0 at 0 (closed).
@@ -470,17 +459,15 @@ pub struct FlowTarget {
     pub pct: u8,
     /// ml/min the curve gives at that position: the top of the curve when `clipped` from above
     pub flow_ml: u32,
-    /// the flow lies above qmax or above the last point of the curve, above 0 below the first
-    /// flow above 0 of the curve (Rust 2.2.15), or (R2) its position below the lowest position
-    /// of a lift
+    /// the flow lies above qmax or above the last point of the curve, or above 0 below the first
+    /// flow above 0 of the curve (Rust 2.2.15)
     pub clipped: bool,
 }
 
 /// The target of `flow_ml` ml/min.
 pub fn flow_target(c: &FlowConfig, flow_ml: u32) -> FlowTarget {
     let ml = flow_ml.min(u32::from(c.qmax_ml));
-    let on_curve = curve_position(c, ml);
-    let counts = floor_clamp(c, on_curve);
+    let counts = flow_counts(c, ml);
     let top = c.points().last().map_or(0, |p| u32::from(p.flow_ml));
     // the least flow of the curve: the first above 0
     let least = c
@@ -492,7 +479,7 @@ pub fn flow_target(c: &FlowConfig, flow_ml: u32) -> FlowTarget {
         ml: ml as u16,
         pct: stroke_pct(c, counts),
         flow_ml: counts_flow(c, counts),
-        clipped: flow_ml > ml || ml > top || (1..least).contains(&ml) || counts != on_curve,
+        clipped: flow_ml > ml || ml > top || (1..least).contains(&ml),
     }
 }
 
@@ -868,18 +855,57 @@ pub fn write_flow_config_json(jw: &mut JsonWriter<'_>, c: &FlowConfig) {
     jw.end_object();
 }
 
+/// What reads the value of a key of a JSON object ([`Cursor::members`]).
+pub(crate) type Member<'c, 'a> = dyn FnMut(&mut Cursor<'a>, &'a [u8]) -> Result<(), FlowError> + 'c;
+
 /// The text of a JSON document being read.
-struct Cursor<'a> {
+pub(crate) struct Cursor<'a> {
     s: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
+    pub(crate) fn new(s: &'a [u8]) -> Self {
+        Self { s, pos: 0 }
+    }
+
+    /// A flat JSON object and nothing after it: `member` reads the value of each of its keys.
+    pub(crate) fn members(&mut self, member: &mut Member<'_, 'a>) -> Result<(), FlowError> {
+        self.ws();
+        if !self.take(b'{') {
+            return Err(FlowError::Malformed);
+        }
+        self.ws();
+        if !self.take(b'}') {
+            loop {
+                self.ws();
+                let key = self.string().ok_or(FlowError::Malformed)?;
+                self.ws();
+                if !self.take(b':') {
+                    return Err(FlowError::Malformed);
+                }
+                member(self, key)?;
+                self.ws();
+                if self.take(b'}') {
+                    break;
+                }
+                if !self.take(b',') {
+                    return Err(FlowError::Malformed);
+                }
+            }
+        }
+        self.ws();
+        if self.pos != self.s.len() {
+            return Err(FlowError::Malformed);
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<u8> {
         self.s.get(self.pos).copied()
     }
 
-    fn ws(&mut self) {
+    pub(crate) fn ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
             self.pos += 1;
         }
@@ -905,7 +931,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// A JSON string (the quotes consumed, escapes kept as written): its bytes.
-    fn string(&mut self) -> Option<&'a [u8]> {
+    pub(crate) fn string(&mut self) -> Option<&'a [u8]> {
         if !self.take(b'"') {
             return None;
         }
@@ -926,7 +952,7 @@ impl<'a> Cursor<'a> {
 
     /// A JSON number without an exponent: its value x 1000 (at most three decimals; more, an
     /// exponent or a value beyond 2000000 is a malformed number for the layer).
-    fn milli(&mut self) -> Option<i32> {
+    pub(crate) fn milli(&mut self) -> Option<i32> {
         let neg = self.take(b'-');
         let start = self.pos;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -959,7 +985,7 @@ impl<'a> Cursor<'a> {
     }
 
     /// A JSON bool, else `err`.
-    fn boolean(&mut self, err: FlowError) -> Result<bool, FlowError> {
+    pub(crate) fn boolean(&mut self, err: FlowError) -> Result<bool, FlowError> {
         if self.word(b"true") {
             Ok(true)
         } else if self.word(b"false") {
@@ -971,7 +997,7 @@ impl<'a> Cursor<'a> {
 }
 
 /// An integer key: a whole number in `min..=max`, else `err`.
-fn integer(v: i32, min: i64, max: i64, err: FlowError) -> Result<i64, FlowError> {
+pub(crate) fn integer(v: i32, min: i64, max: i64, err: FlowError) -> Result<i64, FlowError> {
     if v % 1000 != 0 {
         return Err(err);
     }
@@ -1091,34 +1117,7 @@ fn apply_member(cur: &mut Cursor<'_>, key: &[u8], c: &mut FlowConfig) -> Result<
 /// JSON bools, `refSide` is "closed" or "open". On an error `c` is left as it was.
 pub fn patch_flow_config_json(c: &mut FlowConfig, json: &[u8]) -> Result<(), FlowError> {
     let mut patched = *c;
-    let mut cur = Cursor { s: json, pos: 0 };
-    cur.ws();
-    if !cur.take(b'{') {
-        return Err(FlowError::Malformed);
-    }
-    cur.ws();
-    if !cur.take(b'}') {
-        loop {
-            cur.ws();
-            let key = cur.string().ok_or(FlowError::Malformed)?;
-            cur.ws();
-            if !cur.take(b':') {
-                return Err(FlowError::Malformed);
-            }
-            apply_member(&mut cur, key, &mut patched)?;
-            cur.ws();
-            if cur.take(b'}') {
-                break;
-            }
-            if !cur.take(b',') {
-                return Err(FlowError::Malformed);
-            }
-        }
-    }
-    cur.ws();
-    if cur.pos != json.len() {
-        return Err(FlowError::Malformed);
-    }
+    Cursor::new(json).members(&mut |cur, key| apply_member(cur, key, &mut patched))?;
     validate_flow_config(&patched)?;
     *c = patched;
     Ok(())
@@ -1196,30 +1195,25 @@ pub struct FlowView {
     /// `qmax` of an enabled valve, ml/min (else 0): the upper bound of the Home Assistant number
     pub qmax_ml: u16,
     pub state: FlowState,
-    /// the held position is known: `counts`, `flow_ml` and `pct` are its values
+    /// the layer believes to know where the valve stands: `counts` and `pct` are its values
     pub known: bool,
-    /// pulses from the reference end stop (0: closed)
+    /// the believed position: pulses above the closed end stop, counted on from every move
     pub counts: u16,
-    /// pulses of the current or last positioning
+    /// pulses the current or last positioning goes to
     pub target_counts: u16,
-    /// ml/min the curve gives at `counts`
-    pub flow_ml: u32,
     /// `counts` in % of the stroke: the position the valve reports
     pub pct: u8,
     /// ml/min of the desired target when it is a flow and the layer runs (the session adds it)
     pub target_ml: Option<u16>,
-    /// a final move ended since the start: `last_ms` and `last_peak` are its
+    /// what the camera reads on the rotameter of the loop; None without a reading, or with one
+    /// older than `staleS`
+    pub reading: Option<Reading>,
+    /// a move of a positioning ended since the start: `last_ms` and `last_peak` are its
     pub last_valid: bool,
-    /// duration of the final move of the last positioning, with R2 of its closing move, whose
-    /// peak shows a sticky valve (the lift that follows is the STM's last move record) (ms)
+    /// duration of the last move of a positioning (ms)
     pub last_ms: u32,
     /// its largest filtered current (0.1 mA)
     pub last_peak: u16,
-    /// the last opening of the open reference from a held position: the pulses it counted minus
-    /// the pulses from that position to the end stop. The end of the closing move no record
-    /// shows; a change of it over time is the drift of the valve. A positioning that R2 started
-    /// again from the end stop shows its own (none without a held position before it).
-    pub ref_delta: Option<i16>,
 }
 
 /// A desired target as the layer serves it: its %, and its ml/min when it is a flow.
@@ -1232,31 +1226,34 @@ pub struct Served {
 impl Served {
     /// The desired target of a valve; None without one.
     pub fn of(s: &ValveState) -> Option<Self> {
-        s.desired_valid.then_some(Self {
+        s.desired_valid.then_some(Self::now(s))
+    }
+
+    /// What the model shows as the desired target of a valve.
+    fn now(s: &ValveState) -> Self {
+        Self {
             pct: s.desired,
             flow_ml: s.flow_target(),
-        })
+        }
+    }
+
+    /// The target is closed: no flow, or 0 %.
+    fn closed(self) -> bool {
+        self.flow_ml.map_or(self.pct == 0, |ml| ml == 0)
     }
 }
 
-/// The step of a positioning (FlowPositionFailed arg1).
+/// The step of a positioning (FlowPositionFailed arg1). 2..4 and 7 were the moves to an end stop
+/// of the versions before 2.2.16.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
     /// `stgtp fallbackPct`
     Fallback = 1,
-    /// the move to the reference end stop
-    Reference = 2,
-    /// the warm-up opening of 300 pulses (preClose)
-    WarmUp = 3,
-    /// the warm-up's close back to the end stop (preClose)
-    WarmClose = 4,
-    /// the final move of the curve's pulses (with a lift: the closing move to below the target)
+    /// the move of the pulses between the believed position and the goal
     Final = 5,
     /// `skeep 1`
     Keep = 6,
-    /// R2: the opening move of the lift after the final closing move
-    Lift = 7,
 }
 
 /// A request of the layer; the session builds the line and reports the result.
@@ -1331,6 +1328,9 @@ enum Await {
     /// the next request waits until `until_ms` (`calib`: or until a calibration of the valve
     /// ended)
     Retry { until_ms: u32, calib: bool },
+    /// the valve cannot be located since `since_ms` ([`locate`]): the STM is still to move it
+    /// to its own target, or has no position of it; at most [`STM_SETTLE_MS`]
+    Position { since_ms: u32 },
 }
 
 /// A running positioning.
@@ -1338,22 +1338,14 @@ enum Await {
 struct Sequence {
     step: Step,
     awaiting: Await,
-    /// move_seq of the valve when the record of the last move of the sequence arrived
-    step_seq: u32,
-    /// moves to the reference end stop that ended before it
-    ref_attempts: u8,
     busy_retries: u16,
     /// the curve changed while it ran: another positioning follows
     restart: bool,
-    /// [`FlowView::ref_delta`] of the reference move of this positioning (with R2 of its first)
-    ref_delta: Option<i16>,
-    /// the held position the final move starts from, with no move to an end stop before it
-    from_held: Option<u16>,
-    /// R2: the pulses of the lift, which the final closing move stops below the target (0: none)
-    lift: u16,
-    /// R2: the closing move or the lift of this positioning ended at an end stop, and the moves
-    /// started again from the reference end stop: a second such end fails
-    r2_rereferenced: bool,
+    /// it did not start from a held position: event FlowPositioned at its end
+    announce: bool,
+    /// it goes to the position of the desired target ([`open_loop`]), worked out when the move
+    /// goes out; else to `target_counts` as they are (a counts request, a step of the regulator)
+    by_curve: bool,
 }
 
 /// What the layer does on a valve (Off and Unsupported are derived from the configuration).
@@ -1364,8 +1356,8 @@ enum Phase {
     Unknown,
     /// the moves of a positioning run
     Positioning(Sequence),
-    /// the STM keeps the position, taken at `move_seq`, since `at_ms`
-    Held { move_seq: u32, at_ms: u32 },
+    /// the STM keeps the position since `at_ms`
+    Held { at_ms: u32 },
     /// the last positioning failed at `at_ms`
     Failed { at_ms: u32 },
     /// the layer was disabled while the STM may keep the position: `skeep 0` goes out once
@@ -1374,6 +1366,16 @@ enum Phase {
     Release { in_flight: Option<u32> },
     /// the layer was disabled: the result of `skeep 0` (handed out at `since_ms`) is awaited
     Releasing { since_ms: u32 },
+}
+
+/// A reading of the camera and what the layer made of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    r: Reading,
+    /// when it came
+    at_ms: u32,
+    /// the regulator made its step from it
+    used: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1385,43 +1387,65 @@ struct FlowValve {
     target_pct: u8,
     /// the desired target the positioning serves
     served: Option<Served>,
-    /// the position the STM keeps (held_valid)
-    held_counts: u16,
-    held_valid: bool,
-    /// the final move of the last positioning (last_valid)
+    /// the believed position of the valve (est_valid): pulses above the closed end stop, counted
+    /// on from every move; no move to an end stop ever checks it
+    est: u16,
+    est_valid: bool,
+    /// move_seq of the valve whose move `est` includes last
+    est_seq: u32,
+    /// the last move of a positioning (last_valid)
     last_valid: bool,
     last_ms: u32,
     last_peak: u16,
     last_start_ms: u32,
     started_once: bool,
-    /// `stgtp fallbackPct` goes before the next positioning (unless the STM target equals it)
-    needs_fallback: bool,
-    /// a counts request arrived while a positioning ran
+    /// a counts request that waits for its positioning
     pending_raw: Option<u16>,
-    ref_delta: Option<i16>,
+    /// the valve stands where a counts request put it: the regulator leaves it there until the
+    /// next target
+    manual: bool,
     /// positionings that failed in a row, from the last success or new target on
     failures: u8,
+    /// the link was lost: `last_seen_ms` of the valve then, and nothing is done on the valve
+    /// until it was polled again
+    blind: Option<u32>,
+    /// the fallback target was acknowledged then: what the model shows of the valve may predate
+    /// it, and nothing is done on the valve until it was polled after that
+    acked_ms: Option<u32>,
+    /// the STM restarted: the flags the model shows of the valve are those of the STM before
+    /// (the read-back of its target can come first), and nothing is done on the valve until it
+    /// was polled again
+    repoll: bool,
+    reg: RegState,
 }
 
 impl FlowValve {
-    /// A valve the layer knows nothing about: unknown, the fallback target due.
+    /// A valve the layer knows nothing about.
     const FRESH: Self = Self {
         phase: Phase::Unknown,
         calib_seen: false,
         target_counts: 0,
         target_pct: 0,
         served: None,
-        held_counts: 0,
-        held_valid: false,
+        est: 0,
+        est_valid: false,
+        est_seq: 0,
         last_valid: false,
         last_ms: 0,
         last_peak: 0,
         last_start_ms: 0,
         started_once: false,
-        needs_fallback: true,
         pending_raw: None,
-        ref_delta: None,
+        manual: false,
         failures: 0,
+        blind: None,
+        acked_ms: None,
+        repoll: false,
+        reg: RegState {
+            new_target: false,
+            flips: 0,
+            flowed: false,
+        },
     };
 
     /// The wait before the retry of the last failed positioning.
@@ -1430,7 +1454,7 @@ impl FlowValve {
         FAILED_RETRY_MS[usize::from(self.failures).saturating_sub(1).min(last)]
     }
 
-    /// Less than `min_interval_s` passed since the last positioning.
+    /// Less than `min_interval_s` passed since the last positioning to a target.
     fn too_soon(&self, cfg: &FlowConfig, now_ms: u32) -> bool {
         let interval = u32::from(cfg.min_interval_s) * 1000;
         self.started_once && elapsed_ms(now_ms, self.last_start_ms) < interval
@@ -1474,19 +1498,8 @@ impl FlowValve {
     }
 }
 
-/// Pulses the move to the closed reference adds to the believed position.
-pub const CLOSE_EXTRA_COUNTS: u16 = 500;
-/// Pulses of a further move to the reference when the first did not reach the end stop ...
-pub const REF_RETRY_COUNTS: u16 = 800;
-/// ... and how many such moves a positioning tries at most.
-pub const REF_ATTEMPTS: u8 = 3;
-/// Pulses of the warm-up opening (preClose).
-pub const WARM_UP_COUNTS: u16 = 300;
 /// A move the STM accepted must have ended within this time.
 pub const MOVE_TIMEOUT_MS: u32 = 120_000;
-/// FlowPositionFailed arg2 when the closing move or the lift of R2 met an end stop a second time
-/// in one positioning (-1 no reply, -2 timeout).
-pub const R2_END_STOP_AGAIN: i32 = -3;
 /// `svmov err 2` (busy): the move is sent again after ...
 pub const BUSY_RETRY_MS: u32 = 3_000;
 /// ... at most this often.
@@ -1495,12 +1508,16 @@ pub const BUSY_RETRIES_MAX: u16 = 100;
 /// or after this time.
 pub const CALIB_RETRY_MS: u32 = 60_000;
 /// A failed positioning is tried again after these times, the last from then on, or with the next
-/// target. A retry is a whole sequence through the end stop, which the actuators should not see
-/// without end.
+/// target.
 pub const FAILED_RETRY_MS: [u32; 4] = [300_000, 600_000, 1_200_000, 3_600_000];
 /// A request whose result has not come within this time counts as not queued (far beyond a
 /// queue wait with its attempts and the STM's start-up hold).
 pub const FLOW_REQ_TIMEOUT_MS: u32 = 30_000;
+/// A valve the STM is to move to its own target is waited for this long (the STM moves one valve
+/// at a time, twelve of them after its start: a reference move and the move to the target each);
+/// then it is taken where the STM says it stands. One the STM has no position of by then fails
+/// its positioning.
+pub const STM_SETTLE_MS: u32 = 600_000;
 
 const STATUS_OPENING: u8 = 2;
 const STATUS_CLOSING: u8 = 3;
@@ -1518,11 +1535,82 @@ fn can_move(s: &ValveState, inp: FlowInputs) -> bool {
         && inp.link_up
 }
 
+/// The STM holds the valve where the last service move left it.
+fn holds(s: &ValveState) -> bool {
+    (s.stm_flags & STM_FLAG_SVC_HOLD) != 0
+}
+
+/// The STM keeps that hold until the layer ends it.
+fn keeps(s: &ValveState) -> bool {
+    (s.stm_flags & STM_FLAG_SVC_KEEP) != 0
+}
+
+/// The STM has no position of the valve: before its next move of its own it runs to an end stop
+/// (after its start, after a calibration that was stopped).
+fn unreferenced(s: &ValveState) -> bool {
+    (s.stm_flags & STM_FLAG_NEEDS_REF) != 0
+}
+
+/// The last move of the valve ended at the closed end stop.
+fn shut(s: &ValveState) -> bool {
+    s.last_move.dir == MoveDir::Close && s.last_move.stop == StopReason::EndStop
+}
+
+/// The direction of the last move of the valve: 1 opening, -1 closing, 0 without a move.
+fn last_dir(s: &ValveState) -> i8 {
+    match (s.last_move.stop, s.last_move.dir) {
+        (StopReason::None, _) => 0,
+        (_, MoveDir::Open) => 1,
+        (_, MoveDir::Close) => -1,
+    }
+}
+
+/// The desired target of the valve is closed: no flow, or 0 %.
+fn closed(s: &ValveState) -> bool {
+    Served::now(s).closed()
+}
+
+/// The believed position after a move: on by the pulses it counted, whatever stopped it; a
+/// closing move that ended at the end stop stands at 0.
+fn moved(est: u16, m: &MoveResult) -> u16 {
+    let n = m.counted_counts.min(u32::from(FLOW_COUNTS_MAX)) as u16;
+    match (m.dir, m.stop) {
+        (MoveDir::Close, StopReason::EndStop) => 0,
+        (MoveDir::Close, _) => est.saturating_sub(n),
+        (MoveDir::Open, _) => est.saturating_add(n).min(FLOW_COUNTS_MAX),
+    }
+}
+
+/// What a pass of the layer over a valve works with.
+struct Pass<'a> {
+    cfg: &'a FlowConfig,
+    reg: &'a RegParams,
+    s: &'a ValveState,
+    valve: u8,
+    inp: FlowInputs,
+    now_ms: u32,
+    /// a loop of the controller shows a flow: water runs through the manifold
+    supply: bool,
+    /// no loop shows one and this valve is the one that looks for it
+    probe: bool,
+    /// the target the valve was left at before the restart of the ESP ([`FlowLayer::left`])
+    left: Option<Served>,
+}
+
 /// The layer over the 12 valves.
 #[derive(Clone, Debug)]
 pub struct FlowLayer {
     cfg: [FlowConfig; N],
     v: [FlowValve; N],
+    /// the last reading of the camera of each loop, newer than `staleS`
+    seen: [Option<Seen>; N],
+    /// the desired target of each valve as it came back from storage at the start of the ESP,
+    /// taken at the first pass (`looked`), before a command could replace it: the target the
+    /// valve was left at, until the layer has a position of its own or a calibration moved the
+    /// valve
+    left: [Option<Served>; N],
+    looked: bool,
+    reg: RegParams,
     supported: bool,
     cursor: usize,
     dirty: bool,
@@ -1537,11 +1625,15 @@ impl Default for FlowLayer {
 static DEFAULT_CONFIG: FlowConfig = FlowConfig::DEFAULT;
 
 impl FlowLayer {
-    /// Every valve disabled, the STM not yet known to support the layer.
+    /// Every valve disabled, the regulator off, the STM not yet known to support the layer.
     pub fn new() -> Self {
         Self {
             cfg: [FlowConfig::DEFAULT; N],
             v: [FlowValve::FRESH; N],
+            seen: [None; N],
+            left: [None; N],
+            looked: false,
+            reg: RegParams::DEFAULT,
             supported: false,
             cursor: 0,
             dirty: false,
@@ -1554,9 +1646,10 @@ impl FlowLayer {
     }
 
     /// The configuration of every valve (storage, config changes). A valve that gets enabled
-    /// starts unknown and sends the fallback target before its first positioning; one that gets
-    /// disabled releases its keep; an enabled valve whose curve, correction, reference side or
-    /// qmax changed is positioned again.
+    /// starts unknown (the fallback target goes before its first positioning when the STM's
+    /// target is another); one that gets
+    /// disabled releases its keep; an enabled valve whose curve, correction, stroke, floor or
+    /// qmax changed is positioned again, from where it stands.
     pub fn set_configs(&mut self, cfgs: &[FlowConfig; N]) {
         for ((cur, new), fv) in self.cfg.iter_mut().zip(cfgs).zip(self.v.iter_mut()) {
             if cur.enabled != new.enabled {
@@ -1590,6 +1683,27 @@ impl FlowLayer {
         }
     }
 
+    /// The settings of the regulator (storage, `POST /api/flow/reg`).
+    pub fn set_reg(&mut self, reg: &RegParams) {
+        self.reg = *reg;
+    }
+
+    pub fn reg(&self) -> &RegParams {
+        &self.reg
+    }
+
+    /// What the camera read on the loop of `valve`, as it came over MQTT just now.
+    pub fn set_reading(&mut self, valve: u8, r: Reading, now_ms: u32) {
+        if let Some(slot) = self.seen.get_mut(usize::from(valve)) {
+            *slot = Some(Seen {
+                r,
+                at_ms: now_ms,
+                used: false,
+            });
+            self.dirty = true;
+        }
+    }
+
     /// The STM firmware supports the layer (2.2.8 and up). While it does not, every enabled
     /// valve shows `unsupported` and nothing is sent; a change forgets the requests in flight.
     pub fn set_supported(&mut self, on: bool) {
@@ -1617,10 +1731,14 @@ impl FlowLayer {
         self.supported && self.cfg.get(i).is_some_and(|c| c.enabled)
     }
 
-    /// Every valve unknown with the fallback target due; the last move kept.
+    /// Every valve unknown; the last move kept, and where the valve is believed to stand: a
+    /// restart of the STM moves no valve.
     fn forget_stm(&mut self) {
         for fv in &mut self.v {
             *fv = FlowValve {
+                est: fv.est,
+                est_valid: fv.est_valid,
+                est_seq: fv.est_seq,
                 last_valid: fv.last_valid,
                 last_ms: fv.last_ms,
                 last_peak: fv.last_peak,
@@ -1631,8 +1749,8 @@ impl FlowLayer {
     }
 
     /// A new STM session (reboot, reset, flash, re-sync): the keeps are gone with the STM's
-    /// RAM, every enabled valve is unknown (a held one with the event FlowHoldLost) and sends
-    /// the fallback target first.
+    /// RAM, every enabled valve is unknown (a held one with the event FlowHoldLost); the
+    /// read-back of the STM's target says whether the fallback target goes first.
     pub fn on_stm_rebooted(&mut self, log: &mut dyn FnMut(&Event)) {
         for (i, fv) in self.v.iter().enumerate() {
             if self.active(i) && matches!(fv.phase, Phase::Held { .. }) {
@@ -1640,6 +1758,9 @@ impl FlowLayer {
             }
         }
         self.forget_stm();
+        for fv in &mut self.v {
+            fv.repoll = true;
+        }
     }
 
     /// The valve moves for the layer: the planner polls it fast.
@@ -1652,71 +1773,80 @@ impl FlowLayer {
                 .is_some_and(|fv| matches!(fv.phase, Phase::Positioning(_)))
     }
 
-    /// A positioning was handed out or completed: the snapshot is due.
+    /// A positioning was handed out or completed, or a reading came: the snapshot is due.
     pub fn take_dirty(&mut self) -> bool {
         core::mem::take(&mut self.dirty)
     }
 
-    /// `POST /api/valves/{n}/flow/counts`: positions the valve to `counts` corrected pulses at
-    /// once (0: closed), outside the dead band and the interval; with R2 not raised to the floor,
-    /// and its lift ends there at most; `desired` is the valve's desired target, which the layer
-    /// then counts as served until it changes. While a positioning runs, the request follows it.
-    /// False when the layer does not run on the valve.
-    pub fn position_counts(
-        &mut self,
-        valve: u8,
-        counts: u16,
-        desired: Option<Served>,
-        now_ms: u32,
-    ) -> bool {
+    /// `POST /api/valves/{n}/flow/counts`: positions the valve to `counts` pulses of its believed
+    /// position (0: the closed end of the stroke), outside the dead band and the interval, with
+    /// one move from where it stands; `desired` is the valve's desired target, which the layer
+    /// then counts as served until it changes, and the regulator leaves the valve there until
+    /// then. While a positioning runs, the request follows it. False when the layer does not run
+    /// on the valve.
+    pub fn position_counts(&mut self, valve: u8, counts: u16, desired: Option<Served>) -> bool {
         let i = usize::from(valve);
         if !self.active(i) {
             return false;
         }
-        let (Some(fv), Some(cfg)) = (self.v.get_mut(i), self.cfg.get(i)) else {
+        let Some(fv) = self.v.get_mut(i) else {
             return false;
         };
-        let counts = counts.min(FLOW_COUNTS_MAX);
         fv.served = desired;
         fv.failures = 0;
-        if matches!(fv.phase, Phase::Positioning(_)) {
-            fv.pending_raw = Some(counts);
-        } else {
-            fv.pending_raw = None;
-            begin_exact(fv, cfg, None, counts, now_ms);
-        }
+        fv.pending_raw = Some(counts.min(FLOW_COUNTS_MAX));
         self.dirty = true;
         true
     }
 
+    /// Whether a loop of the controller shows a flow and, without one, the valve that looks for
+    /// it: the first with a target above 0 l/min whose loop reads 0.
+    fn water(&self) -> (bool, Option<usize>) {
+        let mut supply = false;
+        let mut probe = None;
+        for (i, (fv, rd)) in self.v.iter().zip(&self.seen).enumerate() {
+            match rd.map(|rd| rd.r) {
+                Some(Reading::Over | Reading::Flow(1..)) => supply = true,
+                Some(Reading::Flow(0)) if probe.is_none() => {
+                    let wants = fv.served.and_then(|t| t.flow_ml).is_some_and(|ml| ml > 0);
+                    probe = wants.then_some(i);
+                }
+                _ => {}
+            }
+        }
+        (supply, probe.filter(|_| !supply))
+    }
+
     /// The next request of the layer, at most one in flight over all valves (the STM moves one
     /// valve at a time): the release of a disabled valve, the continuation of a running
-    /// positioning, else the start of one for a valve whose desired target is not the one its
-    /// held position serves. A new target is applied only when the interval since the last
-    /// positioning has passed and, as a flow, when it differs from the flow of the held position by
-    /// the dead band; closing and the first positioning since the start are not delayed. A held valve goes to a new target with one
-    /// move and `skeep` when it can ([`direct_seq`]), with R2 it serves one near its target where
-    /// it stands ([`standing_target`]). A valve in assembly, calibrating, moving, at
-    /// its lease failsafe or without v3 data waits. A sequence between its moves starts again from
-    /// the reference end stop when the valve is no longer where the last move left it (another
-    /// move record, no service hold) or the link was lost.
+    /// positioning, else the start of one. Every move is a number of pulses from where the valve
+    /// is believed to stand ([`locate`]); none goes to an end stop.
+    ///
+    /// A positioning starts for a valve whose desired target is not the one it serves: with a
+    /// reading of the camera that came at least `settleS` after the valve stopped, by the pulses
+    /// the curve gives between the flow that was read and the target, else by the curve from the
+    /// believed position ([`open_loop`]). A new target is applied only when the interval since
+    /// the last one has passed and, as a flow, when it differs from the served one by the dead
+    /// band; closing and the first positioning since the start are not delayed. A valve that
+    /// stands at its target and that the STM still keeps (after a restart of the ESP) is held
+    /// without a request.
+    ///
+    /// A held valve at its target is regulated: each reading of the camera makes one step
+    /// ([`regulate`]). A valve in assembly, calibrating, moving, at its lease failsafe or
+    /// without v3 data waits, and so does every valve after a loss of the link until it was
+    /// polled again.
     pub fn next(
         &mut self,
         model: &ValveModel,
         inp: FlowInputs,
         now_ms: u32,
     ) -> Option<FlowRequest> {
-        if !inp.link_up {
-            // What the model shows of a valve may predate the loss: a sequence between its
-            // moves starts again from the end stop.
-            for fv in &mut self.v {
-                if let Phase::Positioning(seq) = &mut fv.phase {
-                    if matches!(seq.awaiting, Await::Nothing | Await::Retry { .. })
-                        && after_move(seq.step)
-                    {
-                        rereference(seq, &mut fv.held_valid);
-                    }
-                }
+        if !core::mem::replace(&mut self.looked, true) {
+            // The first pass after the start of the ESP: no command came yet, so a target the
+            // model shows as restored is the one its valve was left at.
+            for (left, valve) in self.left.iter_mut().zip(0u8..) {
+                let s = model.valve(valve);
+                *left = Served::of(s).filter(|_| s.source == TargetSource::Restored);
             }
         }
         for fv in &mut self.v {
@@ -1729,13 +1859,21 @@ impl FlowLayer {
                 requeue(fv, now_ms);
             }
         }
+        if !inp.link_up {
+            // What the model shows of a valve may predate the loss.
+            for (fv, valve) in self.v.iter_mut().zip(0u8..) {
+                fv.blind = Some(model.valve(valve).last_seen_ms);
+            }
+            return None;
+        }
         if self.v.iter().any(FlowValve::in_flight) {
             return None;
         }
+        let (supply, probe) = self.water();
         let cursor = self.cursor;
         for i in (cursor..N).chain(0..cursor) {
             let valve = i as u8;
-            if matches!(self.v[i].phase, Phase::Release { in_flight: None }) && inp.link_up {
+            if matches!(self.v[i].phase, Phase::Release { in_flight: None }) {
                 self.v[i].phase = Phase::Releasing { since_ms: now_ms };
                 self.dirty = true;
                 return Some(FlowRequest::Keep { valve, on: false });
@@ -1744,15 +1882,46 @@ impl FlowLayer {
                 continue;
             }
             let s = model.valve(valve);
-            let (fv, cfg) = (&mut self.v[i], &self.cfg[i]);
-            let req = if matches!(fv.phase, Phase::Positioning(_)) {
-                continue_sequence(fv, cfg, s, valve, inp, now_ms)
-            } else {
-                start_if_due(fv, cfg, s, valve, inp, now_ms)
+            let (fv, seen) = (&mut self.v[i], &mut self.seen[i]);
+            if core::mem::take(&mut fv.repoll) {
+                fv.blind = Some(s.last_seen_ms);
+            }
+            if fv.blind == Some(s.last_seen_ms) {
+                continue;
+            }
+            fv.blind = None;
+            if fv
+                .acked_ms
+                .is_some_and(|at| !(1..0x8000_0000).contains(&elapsed_ms(s.last_seen_ms, at)))
+            {
+                continue;
+            }
+            fv.acked_ms = None;
+            let pass = Pass {
+                cfg: &self.cfg[i],
+                reg: &self.reg,
+                s,
+                valve,
+                inp,
+                now_ms,
+                supply,
+                probe: probe == Some(i),
+                left: self.left[i],
             };
+            let before = *fv;
+            let req = if matches!(fv.phase, Phase::Positioning(_)) {
+                continue_sequence(fv, &pass)
+            } else {
+                start_if_due(fv, seen, &pass)
+            };
+            if *fv != before {
+                self.dirty = true;
+            }
+            if fv.est_valid {
+                self.left[i] = None;
+            }
             if req.is_some() {
                 self.cursor = (i + 1) % N;
-                self.dirty = true;
                 return req;
             }
         }
@@ -1802,8 +1971,8 @@ impl FlowLayer {
         seq.awaiting = Await::Nothing;
         fv.phase = match (sent.req, outcome) {
             (FlowRequest::SetTarget { .. }, FlowOutcome::Ok) => {
-                fv.needs_fallback = false;
-                seq.step = Step::Reference;
+                fv.acked_ms = Some(now_ms);
+                seq.step = Step::Final;
                 Phase::Positioning(seq)
             }
             (FlowRequest::Move { dir, counts, .. }, FlowOutcome::Ok) => {
@@ -1842,12 +2011,17 @@ impl FlowLayer {
         };
     }
 
-    /// Once per second: the end of an accepted move (its record arrived: direction and
-    /// requested pulses match, the valve no longer moves), its timeout, the end of a
-    /// calibration a move waits for, and a held valve whose keep is gone (the STM flag, or
-    /// another move of the valve) -> unknown, event FlowHoldLost.
+    /// Once per second: a reading older than `staleS` is dropped; the end of an accepted move
+    /// (its record arrived: direction and requested pulses match, the valve no longer moves),
+    /// its timeout, the end of a calibration a move waits for, and a held valve whose keep is
+    /// gone (the STM flag, or another move of the valve) -> unknown, event FlowHoldLost.
     pub fn tick(&mut self, model: &ValveModel, now_ms: u32, log: &mut dyn FnMut(&Event)) {
+        let stale_ms = u32::from(self.reg.stale_s) * 1000;
         for i in 0..N {
+            if self.seen[i].is_some_and(|rd| elapsed_ms(now_ms, rd.at_ms) >= stale_ms) {
+                self.seen[i] = None;
+                self.dirty = true;
+            }
             if !self.active(i) {
                 continue;
             }
@@ -1855,7 +2029,10 @@ impl FlowLayer {
             let s = model.valve(valve);
             let fv = &mut self.v[i];
             if s.calibrating {
+                // its strokes move the valve: what the layer knew of its position is gone
                 fv.calib_seen = true;
+                fv.est_valid = false;
+                self.left[i] = None;
             } else if fv.calib_seen {
                 fv.calib_seen = false;
                 if let Phase::Positioning(seq) = &mut fv.phase {
@@ -1882,21 +2059,32 @@ impl FlowLayer {
                         && s.last_move.dir == dir
                         && s.last_move.requested_counts == u32::from(counts);
                     if record && !moving {
-                        fv.phase = move_done(fv, seq, &self.cfg[i], s, valve, now_ms, log);
+                        let cfg = (&self.cfg[i], &self.reg);
+                        fv.phase = move_done(fv, seq, cfg, s, valve, now_ms, log);
                         self.dirty = true;
                     } else if elapsed_ms(now_ms, since_ms) >= MOVE_TIMEOUT_MS {
                         fv.phase = fail(fv, seq.step, valve, -2, b"timeout", now_ms, log);
                         self.dirty = true;
                     }
                 }
-                Phase::Held { move_seq, at_ms } => {
+                Phase::Positioning(
+                    seq @ Sequence {
+                        awaiting: Await::Position { since_ms },
+                        ..
+                    },
+                ) => {
+                    // (a valve that only waits for the STM to drive it to its own target is
+                    // taken where it stands by then: continue_sequence)
+                    if unreferenced(s) && elapsed_ms(now_ms, since_ms) >= STM_SETTLE_MS {
+                        fv.phase = fail(fv, seq.step, valve, -3, b"no position", now_ms, log);
+                        self.dirty = true;
+                    }
+                }
+                Phase::Held { at_ms } => {
                     let since = elapsed_ms(s.last_seen_ms, at_ms);
                     let fresh = (1..0x8000_0000).contains(&since);
-                    let lost =
-                        (fresh && (s.stm_flags & STM_FLAG_SVC_KEEP) == 0) || s.move_seq != move_seq;
-                    if lost {
+                    if (fresh && !keeps(s)) || s.move_seq != fv.est_seq {
                         fv.phase = Phase::Unknown;
-                        fv.held_valid = false;
                         log(&event(
                             EventCode::FlowHoldLost,
                             valve,
@@ -1915,7 +2103,8 @@ impl FlowLayer {
     /// What the snapshot shows of valve `valve`.
     pub fn view(&self, valve: u8) -> FlowView {
         let i = usize::from(valve);
-        let (Some(cfg), Some(fv)) = (self.cfg.get(i), self.v.get(i)) else {
+        let (Some(cfg), Some(fv), Some(seen)) = (self.cfg.get(i), self.v.get(i), self.seen.get(i))
+        else {
             return FlowView::default();
         };
         let state = if !cfg.enabled {
@@ -1926,30 +2115,20 @@ impl FlowLayer {
             fv.state()
         };
         let running = state != FlowState::Off && state != FlowState::Unsupported;
-        let known = running && fv.held_valid;
-        let flow_ml = if known {
-            counts_flow(cfg, fv.held_counts)
-        } else {
-            0
-        };
+        let known = running && fv.est_valid;
         FlowView {
             enabled: cfg.enabled,
             qmax_ml: if cfg.enabled { cfg.qmax_ml } else { 0 },
             state,
             known,
-            counts: if known { fv.held_counts } else { 0 },
+            counts: if known { fv.est } else { 0 },
             target_counts: fv.target_counts,
-            flow_ml,
-            pct: if known {
-                stroke_pct(cfg, fv.held_counts)
-            } else {
-                0
-            },
+            pct: if known { stroke_pct(cfg, fv.est) } else { 0 },
             target_ml: None,
+            reading: seen.map(|rd| rd.r),
             last_valid: running && fv.last_valid,
             last_ms: fv.last_ms,
             last_peak: fv.last_peak,
-            ref_delta: fv.ref_delta.filter(|_| running),
         }
     }
 }
@@ -1959,309 +2138,328 @@ fn event(code: EventCode, valve: u8, a1: i32, a2: i32, text: &[u8]) -> Event {
     make_event(code, event_default_severity(code), valve, a1, a2, text)
 }
 
-/// The fallback target goes out when the STM's target is known to be another one (another
-/// client, an assembly), and after an enable or a new STM session while it is not known.
-fn fallback_due(fv: &FlowValve, cfg: &FlowConfig, s: Option<&ValveState>) -> bool {
-    match s {
-        Some(s) if s.stm_target_known => s.stm_target != cfg.fallback_pct,
-        _ => fv.needs_fallback,
-    }
+/// The fallback target goes out when the STM's target is another one (a new STM session,
+/// another client, an assembly, the first enable). It ends the hold of the valve, and the STM
+/// then drives it there itself. It never goes to a valve the STM has no position of: a target
+/// makes the STM run such a valve to an end stop first, and the layer asks for no such move.
+fn fallback_due(cfg: &FlowConfig, s: &ValveState) -> bool {
+    !unreferenced(s) && s.stm_target != cfg.fallback_pct
 }
 
-/// Starts the moves of a positioning: the fallback target first when it is due and the STM's
-/// target is not it already, else the move to the reference end stop. Called before the phase
-/// of the valve is replaced.
-fn begin_sequence(fv: &mut FlowValve, cfg: &FlowConfig, s: Option<&ValveState>, now_ms: u32) {
-    fv.last_start_ms = now_ms;
-    fv.started_once = true;
-    let step = if fallback_due(fv, cfg, s) {
-        Step::Fallback
+/// Brings the believed position of the valve up to date; false while it cannot be told.
+/// - The layer knows it, and the STM holds or keeps the valve or has no position of it (the
+///   STM moves no such valve): it stands; a move the layer did not make is counted on.
+/// - Else the STM holds the valve at the closed end stop, where its last move ended: 0.
+/// - Else the ESP restarted and the STM keeps the valve, or has no position of it (both
+///   restarted): where the layer left it for the target that came back from storage
+///   ([`left_counts`]).
+/// - Else the STM has no position of the valve and the layer neither: none.
+/// - Else the STM moves the valve itself. It is still to drive it to its own target: none
+///   before it stands there, unless that took [`STM_SETTLE_MS`] (`waited`). Then the STM's own
+///   position ([`stm_counts`]).
+fn locate(fv: &mut FlowValve, p: &Pass<'_>, waited: bool) -> bool {
+    let s = p.s;
+    let left = p.left.filter(|_| keeps(s) || unreferenced(s));
+    if fv.est_valid && (holds(s) || keeps(s) || unreferenced(s)) {
+        if s.move_seq != fv.est_seq {
+            fv.est = moved(fv.est, &s.last_move);
+        }
+    } else if holds(s) && shut(s) {
+        fv.est = 0;
+    } else if let Some(t) = left {
+        fv.est = left_counts(p, t);
+    } else if unreferenced(s) || (!waited && !holds(s) && s.drive != s.position) {
+        return false;
     } else {
-        fv.needs_fallback = false;
-        Step::Reference
-    };
-    fv.phase = Phase::Positioning(Sequence {
-        step,
-        awaiting: Await::Nothing,
-        step_seq: 0,
-        ref_attempts: 0,
-        busy_retries: 0,
-        restart: false,
-        ref_delta: None,
-        from_held: None,
-        lift: 0,
-        r2_rereferenced: false,
-    });
+        fv.est = stm_counts(p.cfg, s);
+    }
+    fv.est_valid = true;
+    fv.est_seq = s.move_seq;
+    true
 }
 
-/// The move record a held valve goes on from when it can reach `counts` with one move: the valve
-/// has no lift (with one, every new target goes through the open end stop, the way its curve was
-/// measured), neither the target nor the held position is closed (the first opening goes through
-/// the open end stop, as the curves were measured), the target lies below the open end stop, and
-/// no `stgtp` is due, which would end the hold.
-fn direct_seq(fv: &FlowValve, cfg: &FlowConfig, s: &ValveState, counts: u16) -> Option<u32> {
-    let Phase::Held { move_seq, .. } = fv.phase else {
-        return None;
-    };
-    let reachable = cfg.lift_counts == 0
-        && fv.held_valid
-        && fv.held_counts > 0
-        && counts != 0
-        && counts < cfg.stroke_counts;
-    (reachable && !fallback_due(fv, cfg, Some(s))).then_some(move_seq)
-}
-
-/// The position of the desired target of a valve, with R2 at least the lowest position of a lift.
-fn desired_counts(cfg: &FlowConfig, s: &ValveState) -> u16 {
-    match s.flow_target() {
-        Some(ml) => flow_counts(cfg, u32::from(ml)),
-        None => floor_clamp(cfg, target_counts(cfg, s.desired)),
+/// Where the STM's own position puts the valve: its % times the pulses the STM makes per %, a
+/// hundredth of the opening stroke it learned in whole pulses, which is how the STM drove the
+/// valve there. Without a learned stroke: that % of `strokeCounts`.
+fn stm_counts(cfg: &FlowConfig, s: &ValveState) -> u16 {
+    let pct = s.position.min(100);
+    match s.open_count / 100 {
+        0 => target_counts(cfg, pct),
+        per_pct => (u32::from(pct) * per_pct).min(u32::from(FLOW_COUNTS_MAX)) as u16,
     }
 }
 
-/// Starts a positioning to the desired target at `counts`: one move when the held position allows
-/// it ([`direct_seq`]), else from the reference end stop.
-fn start(fv: &mut FlowValve, cfg: &FlowConfig, s: &ValveState, counts: u16, now_ms: u32) {
-    let direct = direct_seq(fv, cfg, s, counts);
-    begin_sequence(fv, cfg, Some(s), now_ms);
-    if let (Phase::Positioning(seq), Some(move_seq)) = (&mut fv.phase, direct) {
-        seq.step = Step::Final;
-        seq.step_seq = move_seq;
-        seq.from_held = Some(fv.held_counts);
+/// The position of the target `t` by the curve, or by its % of the stroke; closed: the park
+/// position.
+fn counts_of(p: &Pass<'_>, t: Served) -> u16 {
+    match t.flow_ml {
+        _ if t.closed() => park_counts(p.cfg, p.reg),
+        Some(ml) => flow_counts(p.cfg, u32::from(ml)),
+        None => target_counts(p.cfg, t.pct),
     }
-    serve(fv, s, counts);
-    fv.pending_raw = None;
 }
 
-/// The desired target at `counts` is the one the valve works to, or stands at, from now on.
-fn serve(fv: &mut FlowValve, s: &ValveState, counts: u16) {
-    fv.target_pct = s.desired;
-    fv.target_counts = counts;
-    fv.served = Served::of(s);
+/// The position of the desired target of the valve.
+fn desired_counts(p: &Pass<'_>) -> u16 {
+    counts_of(p, Served::now(p.s))
 }
 
-/// Starts a positioning to exactly `counts` corrected pulses.
-fn begin_exact(
-    fv: &mut FlowValve,
-    cfg: &FlowConfig,
-    s: Option<&ValveState>,
-    counts: u16,
-    now_ms: u32,
-) {
-    fv.target_counts = counts;
-    fv.target_pct = stroke_pct(cfg, counts);
-    begin_sequence(fv, cfg, s, now_ms);
+/// Where [`open_loop`] left a valve for the target `t`: at the position of the target, and
+/// `playCounts` below it when its last move closed.
+fn left_counts(p: &Pass<'_>, t: Served) -> u16 {
+    let goal = counts_of(p, t);
+    if !t.closed() && last_dir(p.s) < 0 {
+        goal.saturating_sub(p.reg.play)
+    } else {
+        goal
+    }
 }
 
-/// A flow target the curve gives at the held position, to the dead band. A target in % has none: a
-/// target above the top of the curve gives the flow of any other there, and the valve would stay.
+/// Where the valve goes for its desired target without a reading. Closed: its park position, and
+/// a valve at or below it stays. Else the position of the target ([`desired_counts`]) with the
+/// play of the spindle: the curve was measured with opening moves, so a valve that goes down
+/// stops `playCounts` below the position, and one that closed last stands as if that much higher.
+fn open_loop(fv: &FlowValve, p: &Pass<'_>) -> u16 {
+    let goal = desired_counts(p);
+    if closed(p.s) {
+        return fv.est.min(goal);
+    }
+    let play = p.reg.play;
+    let stands = if last_dir(p.s) < 0 {
+        fv.est.saturating_add(play)
+    } else {
+        fv.est
+    };
+    match goal.cmp(&stands) {
+        core::cmp::Ordering::Greater => goal,
+        core::cmp::Ordering::Less => goal.saturating_sub(play),
+        core::cmp::Ordering::Equal => fv.est,
+    }
+}
+
+/// The reading the regulator may act on for a valve that stands since `at_ms`: the regulator
+/// runs, and the reading came at least `settleS` after that.
+fn usable<'a>(seen: &'a mut Option<Seen>, reg: &RegParams, at_ms: u32) -> Option<&'a mut Seen> {
+    let settle_ms = u32::from(reg.settle_s) * 1000;
+    seen.as_mut()
+        .filter(|rd| reg.enabled && (settle_ms..0x8000_0000).contains(&elapsed_ms(rd.at_ms, at_ms)))
+}
+
+/// The step of the regulator for `reading` at a target of `target_ml`, and the believed
+/// position it starts from. A valve at its closed end stop closes no further; one believed to
+/// stand lower than a closing step is long stands at least that high.
+fn control(fv: &mut FlowValve, p: &Pass<'_>, target_ml: u16, reading: Reading) -> i32 {
+    let out = regulate(
+        &RegInput {
+            cfg: p.cfg,
+            params: p.reg,
+            target_ml,
+            reading,
+            est: fv.est,
+            last_dir: last_dir(p.s),
+            supply: p.supply,
+            probe: p.probe,
+        },
+        &mut fv.reg,
+    );
+    let step = if shut(p.s) { out.step.max(0) } else { out.step };
+    let least = step.saturating_neg().clamp(0, i32::from(FLOW_COUNTS_MAX)) as u16;
+    fv.est = out.est.max(least);
+    step
+}
+
+/// The position `step` pulses from the believed one, inside the range of a position.
+fn stepped(est: u16, step: i32) -> u16 {
+    (i32::from(est) + step).clamp(0, i32::from(FLOW_COUNTS_MAX)) as u16
+}
+
+/// A new flow target less than the dead band from the one the valve serves.
 fn in_dead_band(fv: &FlowValve, cfg: &FlowConfig, s: &ValveState) -> bool {
-    s.flow_target().is_some_and(|ml| {
-        let held = counts_flow(cfg, fv.held_counts);
-        u32::from(ml).abs_diff(held) < u32::from(cfg.deadband_ml)
-    })
+    let served = fv.served.and_then(|t| t.flow_ml);
+    s.flow_target()
+        .zip(served)
+        .is_some_and(|(new, old)| new.abs_diff(old) < cfg.deadband_ml)
 }
 
-/// A valve that is not positioning: starts one when its desired target is due.
-fn start_if_due(
-    fv: &mut FlowValve,
-    cfg: &FlowConfig,
-    s: &ValveState,
-    valve: u8,
-    inp: FlowInputs,
-    now_ms: u32,
-) -> Option<FlowRequest> {
-    if !can_move(s, inp) || s.source == TargetSource::Assembly {
+/// A valve that is not positioning: a counts request, a step of the regulator, or a positioning
+/// when its desired target is due.
+fn start_if_due(fv: &mut FlowValve, seen: &mut Option<Seen>, p: &Pass<'_>) -> Option<FlowRequest> {
+    let (cfg, s) = (p.cfg, p.s);
+    // (the STM's target is not known after a new STM session or an assembly: its read-back
+    // says whether the fallback target is due)
+    if !can_move(s, p.inp) || s.source == TargetSource::Assembly || !s.stm_target_known {
         return None;
     }
     if let Some(counts) = fv.pending_raw.take() {
-        begin_exact(fv, cfg, Some(s), counts, now_ms);
-        return continue_sequence(fv, cfg, s, valve, inp, now_ms);
+        fv.manual = true;
+        fv.target_pct = stroke_pct(cfg, counts);
+        return go(fv, p, Some(counts), true);
     }
     if !s.desired_valid {
         return None;
     }
-    let counts = desired_counts(cfg, s);
     let same = fv.served == Served::of(s);
-    match fv.phase {
-        Phase::Held { .. } => {
-            if same {
+    let held_at = match fv.phase {
+        Phase::Held { at_ms } if same => return regulate_held(fv, seen, p, at_ms),
+        Phase::Held { at_ms } => {
+            if !closed(s) && (in_dead_band(fv, cfg, s) || fv.too_soon(cfg, p.now_ms)) {
                 return None;
             }
-            if counts != 0 && (in_dead_band(fv, cfg, s) || fv.too_soon(cfg, now_ms)) {
-                return None;
-            }
+            Some(at_ms)
         }
-        Phase::Failed { at_ms } if same && elapsed_ms(now_ms, at_ms) < fv.retry_ms() => {
+        Phase::Failed { at_ms } if same && elapsed_ms(p.now_ms, at_ms) < fv.retry_ms() => {
             return None;
         }
-        _ => {}
-    }
+        _ => None,
+    };
     if !same {
         fv.failures = 0;
     }
-    if let Some(at) = standing_target(fv, cfg, s, counts) {
-        // the valve stands there already
-        serve(fv, s, at);
-        return None;
-    }
-    start(fv, cfg, s, counts, now_ms);
-    continue_sequence(fv, cfg, s, valve, inp, now_ms)
-}
-
-/// A new target at `counts` that the held valve serves where it stands, and the target it keeps:
-/// R1 one at its held pulses that one move could reach ([`direct_seq`]); R2 one at most
-/// [`LIFT_SAME_COUNTS`] from the target it was positioned to, which stays its target (a full
-/// positioning through the open end stop would end where it stands; several flows below the
-/// floor are all raised to one position). None: a positioning is due.
-fn standing_target(fv: &FlowValve, cfg: &FlowConfig, s: &ValveState, counts: u16) -> Option<u16> {
-    if !cfg.lifts() {
-        return (counts == fv.held_counts && direct_seq(fv, cfg, s, counts).is_some())
-            .then_some(counts);
-    }
-    let held = matches!(fv.phase, Phase::Held { .. }) && !fallback_due(fv, cfg, Some(s));
-    (held && counts.abs_diff(fv.target_counts) <= LIFT_SAME_COUNTS).then_some(fv.target_counts)
-}
-
-/// Open reference: the pulses of the final closing move from the open end stop, the stroke
-/// minus the target counts (0: the target is the open end stop).
-fn final_close(target_counts: u16, cfg: &FlowConfig) -> u16 {
-    cfg.stroke_counts.saturating_sub(target_counts)
-}
-
-/// The direction and threshold of the move to the reference end stop: closed for a target of
-/// 0 and the closed reference, open for the open one.
-fn reference_move(target_counts: u16, cfg: &FlowConfig) -> (MoveDir, u8) {
-    if target_counts == 0 || cfg.ref_side == RefSide::Closed {
-        (MoveDir::Close, cfg.ref_ma)
-    } else {
-        (MoveDir::Open, cfg.open_ma)
-    }
-}
-
-/// The next request of a running positioning (its result is awaited from now on), None while
-/// it waits.
-fn continue_sequence(
-    fv: &mut FlowValve,
-    cfg: &FlowConfig,
-    s: &ValveState,
-    valve: u8,
-    inp: FlowInputs,
-    now_ms: u32,
-) -> Option<FlowRequest> {
-    let Phase::Positioning(seq) = &mut fv.phase else {
-        return None;
+    fv.manual = false;
+    fv.reg = RegState::default();
+    fv.last_start_ms = p.now_ms;
+    fv.started_once = true;
+    fv.target_pct = s.desired;
+    fv.served = Served::of(s);
+    // a new target above 0 of a held valve whose loop shows a flow: by the reading
+    let read = held_at
+        .and_then(|at_ms| usable(seen, p.reg, at_ms))
+        .filter(|rd| matches!(rd.r, Reading::Over | Reading::Flow(1..)));
+    let goal = match (read, s.flow_target()) {
+        (Some(rd), Some(ml @ 1..)) if locate(fv, p, false) => {
+            rd.used = true;
+            fv.reg.new_target = true;
+            let step = control(fv, p, ml, rd.r);
+            Some(stepped(fv.est, step))
+        }
+        _ => None,
     };
-    if !inp.link_up {
+    go(fv, p, goal, held_at.is_none())
+}
+
+/// A held valve at its target: the step the regulator makes from a reading it has not used.
+/// Targets in l/min and closed are regulated; a valve at a % of its stroke, or where a counts
+/// request put it, is left alone.
+fn regulate_held(
+    fv: &mut FlowValve,
+    seen: &mut Option<Seen>,
+    p: &Pass<'_>,
+    at_ms: u32,
+) -> Option<FlowRequest> {
+    let target_ml = match p.s.flow_target() {
+        Some(ml) => ml,
+        None if closed(p.s) => 0,
+        None => return None,
+    };
+    let rd = usable(seen, p.reg, at_ms).filter(|rd| !rd.used)?;
+    if fv.manual || !locate(fv, p, false) {
         return None;
     }
-    if let Await::Retry { until_ms, .. } = seq.awaiting {
-        if elapsed_ms(now_ms, until_ms) < 0x8000_0000 {
-            seq.awaiting = Await::Nothing;
-        } else {
+    rd.used = true;
+    let step = control(fv, p, target_ml, rd.r);
+    if step == 0 {
+        return None;
+    }
+    go(fv, p, Some(stepped(fv.est, step)), false)
+}
+
+/// The valve goes to `goal`, or (None) to the position of its desired target, which is worked
+/// out when the valve is located. It stands there and the STM keeps it, with no `stgtp` due:
+/// held as it is, without a request. Else a positioning starts: the fallback target first when
+/// it is due, then the move and the keep.
+fn go(fv: &mut FlowValve, p: &Pass<'_>, goal: Option<u16>, announce: bool) -> Option<FlowRequest> {
+    let fallback = fallback_due(p.cfg, p.s);
+    if !fallback && keeps(p.s) && locate(fv, p, false) {
+        let counts = goal.unwrap_or_else(|| open_loop(fv, p));
+        if counts == fv.est {
+            fv.target_counts = counts;
+            fv.phase = Phase::Held { at_ms: p.now_ms };
             return None;
         }
     }
-    if after_move(seq.step)
-        && (s.move_seq != seq.step_seq || (s.stm_flags & STM_FLAG_SVC_HOLD) == 0)
-    {
-        // The valve left where the last move put it while the step waited (a calibration, the
-        // lease, a hold that ran out, another move).
-        rereference(seq, &mut fv.held_valid);
+    if let Some(counts) = goal {
+        fv.target_counts = counts;
     }
-    let req = match seq.step {
-        Step::Fallback => FlowRequest::SetTarget {
+    fv.phase = Phase::Positioning(Sequence {
+        step: if fallback {
+            Step::Fallback
+        } else {
+            Step::Final
+        },
+        awaiting: Await::Nothing,
+        busy_retries: 0,
+        restart: false,
+        announce,
+        by_curve: goal.is_none(),
+    });
+    continue_sequence(fv, p)
+}
+
+/// The next request of a running positioning (its result is awaited from now on), None while
+/// it waits. The move is the pulses from the believed position to the goal, worked out when it
+/// goes out: the valve is located first ([`locate`]), which after the fallback target waits for
+/// the STM to drive the valve there.
+fn continue_sequence(fv: &mut FlowValve, p: &Pass<'_>) -> Option<FlowRequest> {
+    let Phase::Positioning(mut seq) = fv.phase else {
+        return None;
+    };
+    let (cfg, s, valve) = (p.cfg, p.s, p.valve);
+    if let Await::Retry { until_ms, .. } = seq.awaiting {
+        if elapsed_ms(p.now_ms, until_ms) >= 0x8000_0000 {
+            return None;
+        }
+        seq.awaiting = Await::Nothing;
+    }
+    let req = if seq.step == Step::Fallback {
+        FlowRequest::SetTarget {
             valve,
             pct: cfg.fallback_pct,
-        },
-        Step::Keep => FlowRequest::Keep { valve, on: true },
-        step => {
-            if !can_move(s, inp) {
-                return None;
-            }
-            let (dir, counts, max_ma) = match step {
-                Step::Reference => {
-                    let (dir, ma) = reference_move(fv.target_counts, cfg);
-                    let held = fv.held_valid.then_some(fv.held_counts);
-                    let n = reference_counts(seq.ref_attempts, held, s, dir);
-                    (dir, distinct(n, s), ma)
-                }
-                Step::WarmUp => (MoveDir::Open, distinct(WARM_UP_COUNTS, s), cfg.open_ma),
-                Step::WarmClose => (
-                    MoveDir::Close,
-                    distinct(WARM_UP_COUNTS + CLOSE_EXTRA_COUNTS, s),
-                    cfg.ref_ma,
-                ),
-                Step::Lift => (MoveDir::Open, distinct(seq.lift, s), cfg.open_ma),
-                _ => match (seq.from_held, cfg.ref_side) {
-                    (Some(held), _) => {
-                        let (dir, ma) = if fv.target_counts > held {
-                            (MoveDir::Open, cfg.open_ma)
-                        } else {
-                            (MoveDir::Close, cfg.ref_ma)
-                        };
-                        (dir, distinct(fv.target_counts.abs_diff(held), s), ma)
-                    }
-                    (None, RefSide::Closed) => (MoveDir::Open, fv.target_counts, cfg.open_ma),
-                    (None, RefSide::Open) => {
-                        // R2: the close stops the lift below the target
-                        seq.lift = lift_of(cfg, fv.target_counts);
-                        let close = final_close(fv.target_counts - seq.lift, cfg);
-                        (MoveDir::Close, close, cfg.ref_ma)
-                    }
-                },
+        }
+    } else {
+        if !can_move(s, p.inp) {
+            return None;
+        }
+        let stands = fv.est_valid && holds(s) && s.move_seq == fv.est_seq;
+        let since_ms = match seq.awaiting {
+            Await::Position { since_ms } => since_ms,
+            _ => p.now_ms,
+        };
+        if !locate(fv, p, elapsed_ms(p.now_ms, since_ms) >= STM_SETTLE_MS) {
+            seq.awaiting = Await::Position { since_ms };
+            fv.phase = Phase::Positioning(seq);
+            return None;
+        }
+        if seq.by_curve && seq.step == Step::Final {
+            fv.target_pct = s.desired;
+            fv.served = Served::of(s);
+            fv.target_counts = open_loop(fv, p);
+        }
+        let way = i32::from(fv.target_counts) - i32::from(fv.est);
+        if way == 0 || (stands && seq.step == Step::Keep) {
+            seq.step = Step::Keep;
+            FlowRequest::Keep { valve, on: true }
+        } else {
+            seq.step = Step::Final;
+            let (dir, max_ma) = if way > 0 {
+                (MoveDir::Open, cfg.open_ma)
+            } else {
+                (MoveDir::Close, cfg.ref_ma)
             };
             FlowRequest::Move {
                 valve,
                 dir,
-                counts,
+                counts: distinct(way.unsigned_abs() as u16, s),
                 max_ma,
             }
         }
     };
     seq.awaiting = Await::Result(Sent {
         req,
-        since_ms: now_ms,
+        since_ms: p.now_ms,
         seq_at: s.move_seq,
     });
+    fv.phase = Phase::Positioning(seq);
     Some(req)
-}
-
-/// The step continues where the last move of the sequence left the valve.
-fn after_move(step: Step) -> bool {
-    matches!(
-        step,
-        Step::WarmUp | Step::WarmClose | Step::Final | Step::Lift | Step::Keep
-    )
-}
-
-/// The moves start again from the reference end stop, whose distance is unknown now.
-fn rereference(seq: &mut Sequence, held_valid: &mut bool) {
-    seq.step = Step::Reference;
-    seq.ref_attempts = 0;
-    seq.from_held = None;
-    *held_valid = false;
-}
-
-/// Pulses of the move to the reference end stop: closing, the held position plus
-/// [`CLOSE_EXTRA_COUNTS`] (the stroke when the position is unknown); opening, the whole range;
-/// [`REF_RETRY_COUNTS`] for a further attempt.
-fn reference_counts(attempts: u8, held: Option<u16>, s: &ValveState, dir: MoveDir) -> u16 {
-    if attempts > 0 {
-        return REF_RETRY_COUNTS;
-    }
-    if dir == MoveDir::Open {
-        return FLOW_COUNTS_MAX;
-    }
-    if let Some(held) = held {
-        return held.saturating_add(CLOSE_EXTRA_COUNTS).min(FLOW_COUNTS_MAX);
-    }
-    let stroke = s.open_count.max(s.close_count);
-    if stroke == 0 {
-        FLOW_COUNTS_MAX
-    } else {
-        stroke.min(u32::from(FLOW_COUNTS_MAX)) as u16
-    }
 }
 
 /// One pulse more (less at the maximum) when the move would equal the STM's last move, so the
@@ -2277,101 +2475,52 @@ fn distinct(n: u16, s: &ValveState) -> u16 {
     }
 }
 
-/// The record of the accepted move arrived: the next step, or the failure.
+/// The record of the accepted move arrived: the believed position goes on by its pulses, then
+/// the keep, another move, or the failure.
+/// - The pulses were made: the keep.
+/// - A closing move met the closed end stop first: the valve stands at 0 for certain. A goal by
+///   the curve is worked out again from there ([`continue_sequence`]). A step of the regulator
+///   opens from there to its goal above the park position, as the curve was measured: without
+///   the play the closing move allowed for (a counts request names the position of the spindle
+///   and has none). Below the park position nothing is gained by opening again, and it stays
+///   (the regulator closes no further from there).
+/// - An opening move to the open end of the stroke met its end stop: there it stands.
+/// - Anything else (a stall, a current fault, a timeout): the positioning failed where the
+///   pulses left the valve.
 fn move_done(
     fv: &mut FlowValve,
     mut seq: Sequence,
-    cfg: &FlowConfig,
+    (cfg, reg): (&FlowConfig, &RegParams),
     s: &ValveState,
     valve: u8,
     now_ms: u32,
     log: &mut dyn FnMut(&Event),
 ) -> Phase {
-    let stop = s.last_move.stop;
-    let at_end = matches!(stop, StopReason::EndStop | StopReason::EarlyEndStop);
-    let settled = at_end || stop == StopReason::Target;
+    let m = &s.last_move;
     seq.awaiting = Await::Nothing;
-    seq.step_seq = s.move_seq;
-    // R2 started again from the open end stop: the measure of this positioning is that of its
-    // first move there, from the held position; the next move there starts from no such one
-    if at_end && seq.step == Step::Reference && seq.ref_attempts == 0 && !seq.r2_rereferenced {
-        seq.ref_delta = ref_delta(fv, cfg, s);
-    }
-    match seq.step {
-        Step::Reference | Step::WarmClose if at_end => {
-            if fv.target_counts == 0 {
-                // closed: the reference close is the final move
-                fv.held_counts = 0;
-                finish_move(fv, &mut seq, s);
-            } else if cfg.ref_side == RefSide::Open && final_close(fv.target_counts, cfg) == 0 {
-                // the target is the open end stop itself: nothing to close
-                fv.held_counts = cfg.stroke_counts;
-                finish_move(fv, &mut seq, s);
-            } else if seq.step == Step::Reference && fv.pre_close(cfg) {
-                seq.step = Step::WarmUp;
-            } else {
-                seq.step = Step::Final;
+    fv.est = moved(fv.est, m);
+    fv.est_valid = true;
+    fv.est_seq = s.move_seq;
+    fv.last_valid = true;
+    fv.last_ms = m.duration_ms;
+    fv.last_peak = m.peak_current;
+    let open_end = m.dir == MoveDir::Open && fv.target_counts >= cfg.stroke_counts;
+    match m.stop {
+        StopReason::Target => seq.step = Step::Keep,
+        StopReason::EndStop if m.dir == MoveDir::Close => {
+            if seq.by_curve {
+                // worked out again from 0
+            } else if fv.target_counts <= park_counts(cfg, reg) {
+                fv.target_counts = 0;
+            } else if !fv.manual {
+                fv.target_counts = stepped(fv.target_counts, i32::from(reg.play));
             }
         }
-        Step::Reference | Step::WarmClose if stop == StopReason::Target => {
-            seq.ref_attempts = seq.ref_attempts.saturating_add(1);
-            if seq.ref_attempts >= REF_ATTEMPTS {
-                return fail(
-                    fv,
-                    seq.step,
-                    valve,
-                    stop as i32,
-                    b"no end stop",
-                    now_ms,
-                    log,
-                );
-            }
-        }
-        Step::WarmUp if settled => seq.step = Step::WarmClose,
-        // the end stop came before the pulses: where the valve stands is known from there only
-        Step::Final if at_end && seq.from_held.is_some() => {
-            rereference(&mut seq, &mut fv.held_valid);
-        }
-        // R2: the closing move met the closed end stop (the lift would open from the seat to a
-        // position that looks right) or the lift an end stop: where the valve stands is known
-        // from the reference end stop only, and a second time the positioning fails
-        Step::Final | Step::Lift if at_end && seq.lift > 0 => {
-            if seq.r2_rereferenced {
-                return fail(
-                    fv,
-                    seq.step,
-                    valve,
-                    R2_END_STOP_AGAIN,
-                    b"end stop again",
-                    now_ms,
-                    log,
-                );
-            }
-            seq.r2_rereferenced = true;
-            rereference(&mut seq, &mut fv.held_valid);
-        }
-        Step::Final if settled => {
-            let counted = s.last_move.counted_counts.min(u32::from(FLOW_COUNTS_MAX)) as u16;
-            // the held position counts from the closed end stop on both sides
-            fv.held_counts = match (seq.from_held, cfg.ref_side) {
-                (Some(held), _) if s.last_move.dir == MoveDir::Open => {
-                    held.saturating_add(counted).min(FLOW_COUNTS_MAX)
-                }
-                (Some(held), _) => held.saturating_sub(counted),
-                (None, RefSide::Closed) => counted,
-                (None, RefSide::Open) => cfg.stroke_counts.saturating_sub(counted),
-            };
-            finish_move(fv, &mut seq, s);
-            if seq.lift > 0 {
-                seq.step = Step::Lift;
-            }
-        }
-        Step::Lift if stop == StopReason::Target => {
-            let counted = s.last_move.counted_counts.min(u32::from(FLOW_COUNTS_MAX)) as u16;
-            fv.held_counts = fv.held_counts.saturating_add(counted).min(FLOW_COUNTS_MAX);
+        StopReason::EndStop if open_end => {
+            fv.est = fv.target_counts;
             seq.step = Step::Keep;
         }
-        _ => {
+        stop => {
             return fail(
                 fv,
                 seq.step,
@@ -2386,33 +2535,10 @@ fn move_done(
     Phase::Positioning(seq)
 }
 
-/// [`FlowView::ref_delta`] of a whole move that ended at the open end stop from a held position.
-fn ref_delta(fv: &FlowValve, cfg: &FlowConfig, s: &ValveState) -> Option<i16> {
-    (fv.held_valid && s.last_move.dir == MoveDir::Open).then(|| {
-        let counted = s.last_move.counted_counts.min(u32::from(FLOW_COUNTS_MAX)) as i16;
-        counted - cfg.stroke_counts.saturating_sub(fv.held_counts) as i16
-    })
-}
-
-impl FlowValve {
-    /// The warm-up of the closed end stop runs for this positioning.
-    fn pre_close(&self, cfg: &FlowConfig) -> bool {
-        cfg.pre_close && cfg.ref_side == RefSide::Closed
-    }
-}
-
-/// The final move of a positioning ended: its record is kept, the keep follows (with R2 the lift
-/// first).
-fn finish_move(fv: &mut FlowValve, seq: &mut Sequence, s: &ValveState) {
-    fv.last_valid = true;
-    fv.last_ms = s.last_move.duration_ms;
-    fv.last_peak = s.last_move.peak_current;
-    seq.step = Step::Keep;
-}
-
-/// The keep was acknowledged: the position is held at the record of the final move (unknown
-/// when the curve changed meanwhile), event FlowPositioned unless the move went straight from the
-/// last position: a target can come every minute, and the event ring holds 32 entries.
+/// The keep was acknowledged: the valve is held where it is believed to stand (unknown when the
+/// curve changed meanwhile). Event FlowPositioned only for a positioning that did not start from
+/// a held position: a target or a step of the regulator can come every minute, and the event
+/// ring holds 32 entries.
 fn held(
     fv: &mut FlowValve,
     seq: &Sequence,
@@ -2420,35 +2546,20 @@ fn held(
     now_ms: u32,
     log: &mut dyn FnMut(&Event),
 ) -> Phase {
-    fv.held_valid = true;
     fv.failures = 0;
-    // after an R2 restart from the end stop the measure of this positioning or none, never that
-    // of an earlier one
-    fv.ref_delta = if seq.r2_rereferenced {
-        seq.ref_delta
-    } else {
-        seq.ref_delta.or(fv.ref_delta)
-    };
-    if seq.from_held.is_none() {
-        let mut text = [0u8; 12];
-        let n = seq
-            .ref_delta
-            .map_or(0, |d| fmt_fit(&mut text, format_args!("ref {d:+}")));
+    if seq.announce {
         log(&event(
             EventCode::FlowPositioned,
             valve,
-            i32::from(fv.held_counts),
+            i32::from(fv.est),
             i32::from(fv.target_pct),
-            text.get(..n).unwrap_or_default(),
+            b"",
         ));
     }
     if seq.restart {
         Phase::Unknown
     } else {
-        Phase::Held {
-            move_seq: seq.step_seq,
-            at_ms: now_ms,
-        }
+        Phase::Held { at_ms: now_ms }
     }
 }
 
@@ -2462,7 +2573,6 @@ fn fail(
     now_ms: u32,
     log: &mut dyn FnMut(&Event),
 ) -> Phase {
-    fv.held_valid = false;
     fv.failures = fv.failures.saturating_add(1);
     log(&event(
         EventCode::FlowPositionFailed,
@@ -2502,3 +2612,5 @@ fn wait(ms: u32, calib: bool, now_ms: u32) -> Await {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_state;

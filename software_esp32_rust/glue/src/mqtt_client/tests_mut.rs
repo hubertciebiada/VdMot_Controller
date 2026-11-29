@@ -1768,15 +1768,14 @@ fn inbound_a_flow_on_an_inactive_or_unknown_valve_is_rejected_and_cleared() {
 }
 
 const FLOW_TOPIC: &str = "VdMot/valves/1/flow/value";
-const FLOW_HELD: &str = r#"{"state":"held","lpm":1.000,"targetLpm":1.000}"#;
+const FLOW_HELD: &str = r#"{"state":"held","targetLpm":1.000}"#;
 
-/// Valve 1 known with the layer on: the flow of the curve and the target are 1 l/min.
+/// Valve 1 known with the layer on: the target is 1 l/min.
 fn flow_rig(rig: &Rig) {
     rig.use_mqtt(MqttMode::Mqtt);
     rig.snap(|s| {
         s.valves[0].known = true;
         s.flow[0] = FlowView {
-            flow_ml: 1000,
             target_ml: Some(1000),
             ..held_flow()
         };
@@ -1815,7 +1814,7 @@ fn the_flow_goes_out_with_the_valve_retained_as_the_setting_says() {
 }
 
 #[test]
-fn the_flow_shows_null_while_the_position_or_the_target_is_not_known() {
+fn the_flow_shows_null_while_the_target_is_not_one_in_l_min() {
     let rig = Rig::new();
     let mut c = rig.client();
     flow_rig(&rig);
@@ -1823,7 +1822,6 @@ fn the_flow_shows_null_while_the_position_or_the_target_is_not_known() {
         s.flow[0] = FlowView {
             state: FlowState::Unknown,
             known: false,
-            flow_ml: 0,
             target_ml: None,
             ..s.flow[0]
         };
@@ -1831,7 +1829,7 @@ fn the_flow_shows_null_while_the_position_or_the_target_is_not_known() {
     rig.settle(&mut c, 50);
     assert_eq!(
         rig.last(FLOW_TOPIC),
-        r#"{"state":"unknown","lpm":null,"targetLpm":null}"#
+        r#"{"state":"unknown","targetLpm":null}"#
     );
 }
 
@@ -1843,17 +1841,13 @@ fn the_longest_flow_fits_its_json_buffer() {
     rig.snap(|s| {
         s.flow[0] = FlowView {
             state: FlowState::Positioning,
-            flow_ml: u32::from(u16::MAX),
             target_ml: Some(u16::MAX),
             ..s.flow[0]
         };
     });
     rig.settle(&mut c, 50);
     let json = rig.last(FLOW_TOPIC);
-    assert_eq!(
-        json,
-        r#"{"state":"positioning","lpm":65.535,"targetLpm":65.535}"#
-    );
+    assert_eq!(json, r#"{"state":"positioning","targetLpm":65.535}"#);
     assert_eq!(json.len(), FLOW_JSON_MAX);
 }
 
@@ -1880,7 +1874,7 @@ fn on_change_the_flow_goes_out_with_the_min_delay_of_the_valve() {
     assert_eq!(rig.count(FLOW_TOPIC), 2);
     assert_eq!(
         rig.last(FLOW_TOPIC),
-        r#"{"state":"positioning","lpm":1.000,"targetLpm":1.250}"#
+        r#"{"state":"positioning","targetLpm":1.250}"#
     );
 }
 
@@ -2388,7 +2382,7 @@ fn the_contract_constants() {
         (INBOUND_SLOTS, INBOUND_PAYLOAD_MAX, PROFILE_JSON_MAX),
         (4, 33, 643)
     );
-    assert_eq!(FLOW_JSON_MAX, 55);
+    assert_eq!(FLOW_JSON_MAX, 42);
     assert_eq!(
         (
             FULL_SLOTS_PER_PASS,

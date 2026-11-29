@@ -9,7 +9,10 @@ use crate::app::{RTC_LEASE, RTC_TARGETS};
 use crate::boot_guard::BootGuard;
 use crate::port::{HttpMethod, IpInfo, OpenMode};
 use crate::stm_link::release_stm_reset;
-use crate::storage::{KEY_CALIB_SLOT, KEY_LAST_CALIB, KEY_OTA_STM, KEY_TARGETS, NAMESPACE};
+use crate::storage::{
+    KEY_CALIB_SLOT, KEY_FLOW_CAMERAS, KEY_FLOW_REG, KEY_LAST_CALIB, KEY_OTA_STM, KEY_TARGETS,
+    NAMESPACE,
+};
 use crate::testkit::board::TestPlatform;
 use crate::testkit::{run, Device, Ended, FakeBoard, FakeHttpServer, FakeRequest, FakeStm, Reset};
 use vdm_esp_core::common::{copy_string, ALL_VALVES, NO_VALVE};
@@ -17,6 +20,9 @@ use vdm_esp_core::config::{
     encode_config, encode_config_ext, MqttMode, CONFIG_BLOB_MAX, CONFIG_EXT_BLOB_MAX,
 };
 use vdm_esp_core::event_log::Severity;
+use vdm_esp_core::flow_reg::{
+    encode_camera_topics, encode_reg_params, CAMERA_BLOB_MAX, REG_BLOB_SIZE,
+};
 use vdm_esp_core::json_api::NetState;
 use vdm_esp_core::lease_client::{encode_lease_record, LEASE_RECORD_SIZE};
 use vdm_esp_core::net_policy::NetEvidence;
@@ -545,6 +551,16 @@ fn wire_mqtt_host_reads_and_writes_the_shared_objects() {
         assert_eq!(MqttHost::ha_layout(&w), 0);
         MqttHost::set_ha_layout(&w, 2);
         assert_eq!(MqttHost::ha_layout(&w), 2);
+        // the topics of the cameras and their revision (Rust 2.2.16): the load before the
+        // first save, then the save
+        assert_eq!(MqttHost::camera_revision(&w), 0);
+        assert!(st.save_camera_topic(2, b"fm/rotameters/3/flow"));
+        assert_eq!(MqttHost::camera_revision(&w), 2);
+        let mut valves = 0;
+        MqttHost::with_camera_topics(&w, &mut |t| {
+            valves = t.valves_of(b"fm/rotameters/3/flow");
+        });
+        assert_eq!(valves, 1 << 2);
         MqttHost::log(&w, EventCode::LowHeap, NO_VALVE, 1, 2, b"");
         let seq = MqttHost::log(&w, EventCode::LowHeap, NO_VALVE, 5, 6, b"");
         assert_eq!(seq, 2);
@@ -810,6 +826,21 @@ fn wire_stm_link_host_reaches_app_storage_ota_mqtt_and_the_rtc_records() {
     let mut mq = mqtt(p, &shared, &st);
     mq.begin();
     assert_eq!(StmLinkHost::regulator_state(&mut w).mode, MqttMode::MqttHa);
+    // the settings of the flow regulator (Rust 2.2.16), nothing read by a camera
+    assert_eq!(StmLinkHost::flow_reg_revision(&mut w), 0);
+    assert_eq!(StmLinkHost::flow_reg(&mut w), RegParams::DEFAULT);
+    let reg = RegParams {
+        enabled: true,
+        gain_pct: 45,
+        ..RegParams::DEFAULT
+    };
+    assert!(st.save_flow_reg(&reg));
+    assert!(st.save_flow_reg(&reg));
+    assert_eq!(StmLinkHost::flow_reg_revision(&mut w), 2);
+    assert_eq!(StmLinkHost::flow_reg(&mut w), reg);
+    let mut readings = Vec::new();
+    StmLinkHost::take_flow_readings(&mut w, &mut |valve, r| readings.push((valve, r)));
+    assert!(readings.is_empty());
 }
 
 #[test]
@@ -1415,4 +1446,108 @@ fn web_serves_the_api_the_dashboard_and_the_esp_upload_over_the_wiring() {
     web.handle(&mut r);
     assert_eq!(r.response.status, 409);
     assert!(String::from_utf8_lossy(&r.response.body).contains("restarting"));
+}
+
+// ---------------------------------------------------------------- the flow regulator (Rust 2.2.16)
+
+/// The topics of the cameras of two loops.
+const CAMERA: &[u8] = b"fm/rotameters/3/flow";
+const CAMERA_OTHER: &[u8] = b"fm/rotameters/8/flow";
+
+/// What a camera publishes for a loop that flows `lpm` l/min.
+fn camera_payload(lpm: &str) -> Vec<u8> {
+    format!(
+        r#"{{"lpm":{lpm},"n":1,"reasons":[],"spread":0.012,"status":"ok","t":"2026-11-29T10:00:00Z"}}"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn the_reading_of_a_camera_goes_from_the_broker_to_the_session_of_the_stm_thread() {
+    let board = FakeBoard::new();
+    let dev = board.boot();
+    store_config(&dev, |c| {
+        c.mqtt.mode = MqttMode::Mqtt;
+        copy_string(&mut c.mqtt.host, b"broker.lan");
+        c.valves[0].active = true;
+    });
+    // What an earlier boot stored: the settings of the regulator and the camera of valve 3.
+    let reg = RegParams {
+        enabled: true,
+        gain_pct: 45,
+        ..RegParams::DEFAULT
+    };
+    let mut blob = [0u8; REG_BLOB_SIZE];
+    encode_reg_params(&reg, &mut blob);
+    dev.nvs.set_blob(NAMESPACE, KEY_FLOW_REG, &blob);
+    let mut topics = Box::<CameraTopics>::default();
+    assert!(topics.set(2, CAMERA));
+    let mut blob = Box::new([0u8; CAMERA_BLOB_MAX]);
+    let n = encode_camera_topics(&topics, &mut blob);
+    dev.nvs.set_blob(NAMESPACE, KEY_FLOW_CAMERAS, &blob[..n]);
+    let broker = crate::testkit::FakeBroker::default();
+    broker.attach(&dev.tcp, "broker.lan", 1883);
+    let _stm = FakeStm::attach(&dev.uart, &dev.gpio, &dev.clock);
+    dev.eth.got_ip(IpInfo {
+        ip: u32::from_le_bytes([192, 168, 1, 20]),
+        mask: u32::from_le_bytes([255, 255, 255, 0]),
+        gateway: u32::from_le_bytes([192, 168, 1, 1]),
+        dns: 0,
+    });
+    // The subscriptions of `topic` the broker saw, every one at QoS 0.
+    let subscriptions = |topic: &[u8]| {
+        let b = broker.state();
+        let of: Vec<_> = b.subscribed.iter().filter(|s| s.1 == topic).collect();
+        assert!(of.iter().all(|s| s.2 == 0));
+        of.len()
+    };
+    firmware(&dev, |fw| {
+        fw.setup();
+        // the boot load of the app thread
+        assert_eq!(fw.shared.storage.flow_reg(), reg);
+        assert!(fw.shared.storage.cameras_loaded());
+        fw.start();
+        fw.run_ms(10_000);
+        assert_eq!(fw.shared.mqtt.status().state, MqttState::Connected);
+        // The session of the stm thread regulates with the stored settings, the session of the
+        // mqtt thread subscribed the topic of the camera.
+        assert_eq!(*fw.link.session().flow().reg(), reg);
+        assert_eq!(subscriptions(CAMERA), 1);
+        assert_eq!(subscriptions(CAMERA_OTHER), 0);
+        // The retained message of the subscription is of unknown age: dropped. The next one is
+        // the reading of valve 3, in the session and in the snapshot of the other threads.
+        broker.send_publish(CAMERA, &camera_payload("0.9"), 0, true, 0);
+        fw.run_ms(1000);
+        assert_eq!(fw.link.session().flow().view(2).reading, None);
+        broker.send_publish(CAMERA, &camera_payload("1.25"), 0, false, 0);
+        fw.run_ms(1000);
+        let read = Some(Reading::Flow(1250));
+        assert_eq!(fw.link.session().flow().view(2).reading, read);
+        assert_eq!(fw.link.session().flow().view(7).reading, None);
+        let mut snap = Box::<StmSnapshot>::default();
+        fw.shared.app.read_stm_snapshot(&mut snap);
+        assert_eq!(snap.flow[2].reading, read);
+        // What the web thread saves reaches both threads: the settings the session, the camera
+        // of another valve the subscriptions, and every valve waits for its first message again.
+        let reg = RegParams {
+            gain_pct: 30,
+            ..reg
+        };
+        assert!(fw.storage.save_flow_reg(&reg));
+        assert!(fw.storage.save_camera_topic(7, CAMERA_OTHER));
+        fw.run_ms(1000);
+        assert_eq!(*fw.link.session().flow().reg(), reg);
+        assert_eq!(subscriptions(CAMERA), 2);
+        assert_eq!(subscriptions(CAMERA_OTHER), 1);
+        broker.send_publish(CAMERA_OTHER, &camera_payload("0.4"), 0, true, 0);
+        fw.run_ms(1000);
+        assert_eq!(fw.link.session().flow().view(7).reading, None);
+        broker.send_publish(CAMERA_OTHER, &camera_payload("0.5"), 0, false, 0);
+        fw.run_ms(1000);
+        let read = Some(Reading::Flow(500));
+        assert_eq!(fw.link.session().flow().view(7).reading, read);
+        // None of them was a command.
+        assert_eq!(fw.shared.mqtt.status().commands_rejected, 0);
+        assert_eq!(broker.state().connects.len(), 1);
+    });
 }
