@@ -3,8 +3,16 @@ target = "xtensa-esp32-espidf"
 
 [target.xtensa-esp32-espidf]
 linker = "ldproxy"
-# time_t is 64 bit since ESP-IDF 5.0 (libc crate)
-rustflags = ["--cfg", "espidf_time64"]
+# time_t is 64 bit since ESP-IDF 5.0 (libc crate). The remaps shorten the source paths that the
+# panic locations keep in the image (about a hundred texts) to what tells the file: the
+# directories of the build container (tools/rust/esp/Dockerfile) go, `library/core/...`,
+# `<crate>-<version>/...` and `core/src/...`, `glue/src/...` stay.
+rustflags = [
+    "--cfg", "espidf_time64",
+    "--remap-path-prefix=/usr/local/rustup/toolchains/esp/lib/rustlib/src/rust/=",
+    "--remap-path-prefix=/usr/local/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/=",
+    "--remap-path-prefix=/src/software_esp32_rust/=",
+]
 
 [unstable]
 build-std = ["std", "panic_abort"]

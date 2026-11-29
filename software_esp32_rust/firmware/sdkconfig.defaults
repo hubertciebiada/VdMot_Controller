@@ -61,11 +61,16 @@ CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=3072
 # item 7: only log texts of the WiFi and PHY libraries have them, without a %s after them).
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
+# A failed argument or state check of a driver returns its error code without a console line
+# (ESP_RETURN_ON_ERROR and its family: 247 format strings, most of them of esp_eth).
+CONFIG_COMPILER_OPTIMIZATION_CHECKS_SILENT=y
 CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 CONFIG_LOG_MAXIMUM_EQUALS_DEFAULT=y
 CONFIG_LIBC_NEWLIB_NANO_FORMAT=y
 # CONFIG_ESP_ERR_TO_NAME_LOOKUP is not set
 # CONFIG_HTTPD_WS_SUPPORT is not set
+# No termios calls on the console UART: nothing in the firmware sets a terminal mode.
+# CONFIG_VFS_SUPPORT_TERMIOS is not set
 
 # Ethernet: ESP32 EMAC (LAN8720, RMII, clock in on GPIO0) and OpenETH for Espressif QEMU
 CONFIG_ETH_ENABLED=y
@@ -81,6 +86,11 @@ CONFIG_ETH_DMA_TX_BUFFER_NUM=10
 # static RX buffers and dynamic TX buffers (DESIGN.md section 9)
 # CONFIG_ESP_WIFI_NVS_ENABLED is not set
 # CONFIG_ESP_WIFI_SOFTAP_SUPPORT is not set
+# No WPA3 (SAE, with it SAE-PK) and no OWE: they alone hold the elliptic-curve, big-number and
+# key-parsing code of mbedTLS in the image (about 55 KB). The station joins WPA2-PSK networks,
+# WPA2/WPA3 mixed ones as WPA2, and open ones; a WPA3-only or an OWE network it does not join.
+# CONFIG_ESP_WIFI_ENABLE_WPA3_SAE is not set
+# CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA is not set
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER=y
 

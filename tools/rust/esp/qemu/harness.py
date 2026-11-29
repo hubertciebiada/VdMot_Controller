@@ -189,7 +189,19 @@ IDF_PY = "/opt/espressif/python_env/idf5.5_py3.11_env/bin/python"
 # the C++ 2.1.7 core from its release tag (tools/rust/cpp217.sh, run by tools/rust/esp/docker.sh)
 CORE = "/src/.cache/cpp-2.1.7/lib/core"
 WEB = "/src/software_esp32_rust/web"
+# the minify rule of the embedded dashboard files (glue/build.rs calls the same function)
+sys.path.insert(0, "/src/software_esp32_rust/tools")
+import gen_web_assets  # noqa: E402
 MOCK = "/src/software_esp32_rust/tools/mock_api.py"
+
+
+def embedded_source(name: str) -> bytes:
+    """A dashboard file as the image embeds it: its source without indentation, blank lines and
+    comment lines (gen_web_assets.minify)."""
+    with open(os.path.join(WEB, name), "rb") as f:
+        return gen_web_assets.minify(os.path.splitext(name)[1].lower(), f.read())
+
+
 LOADTEST = "/src/software_esp32_rust/tools/loadtest.py"
 # the config POST of the soak scenario, every this many seconds during each load phase
 SOAK_POST_S = 15
@@ -1354,12 +1366,12 @@ class Harness:
                 url = "/" + name
                 a = request(self.port, "GET", url)
                 plain = gzip.decompress(a.body)
-                same = plain == open(os.path.join(WEB, name), "rb").read()
+                same = plain == embedded_source(name)
                 log(f"  GET {url} -> {a.status}, {len(a.body)} B gzip, type {a.headers.get('content-type')},"
                     f" etag {a.headers.get('etag')}, cache {a.headers.get('cache-control')}, "
-                    f"gunzipped == web/{name}: {same}")
+                    f"gunzipped == minified web/{name}: {same}")
                 check(a.status == 200 and a.headers.get("content-encoding") == "gzip" and same,
-                      f"{url} not served as gzip of the source")
+                      f"{url} not served as gzip of the minified source")
                 check(a.headers.get("cache-control") == "no-cache", f"{url}: Cache-Control")
                 etag = a.headers.get("etag")
                 check(etag == '"%08x"' % (binascii.crc32(a.body) & 0xFFFFFFFF), f"{url}: ETag")
@@ -1370,7 +1382,7 @@ class Harness:
                       f"{url}: 304 expected without body and Content-Type")
             a = request(self.port, "GET", "/")
             log(f"  GET / -> {a.status}, {len(a.body)} B")
-            check(a.status == 200 and gzip.decompress(a.body) == open(os.path.join(WEB, "index.html"), "rb").read(),
+            check(a.status == 200 and gzip.decompress(a.body) == embedded_source("index.html"),
                   "/ is not index.html")
         finally:
             q.quit()

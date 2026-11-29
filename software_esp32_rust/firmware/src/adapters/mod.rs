@@ -7,6 +7,7 @@ mod eth;
 mod fs;
 mod gpio;
 mod http;
+mod libc_float;
 mod nvs;
 mod ota;
 mod ping;

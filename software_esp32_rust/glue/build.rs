@@ -1,7 +1,7 @@
 //! The dashboard table of `web_server::assets` (feature `dashboard`, enabled by the firmware):
-//! every file of `software_esp32_rust/web` gzip-compressed with the ETag of its gzip bytes by
-//! the functions of `software_esp32_rust/tools/gen_web_assets.py` (level 9, mtime 0, no file
-//! name, CRC32 ETags, the 160 KB budget), the bytes and ETags of the C++ 2.1.7 image. Needs
+//! every file of `software_esp32_rust/web` minified and gzip-compressed with the ETag of its gzip
+//! bytes by the functions of `software_esp32_rust/tools/gen_web_assets.py` (no indentation, blank
+//! or comment lines; level 9, mtime 0, no file name, CRC32 ETags, the 160 KB budget). Needs
 //! python3 at build time, as the ESP-IDF build does. Without the feature (host tests, mutation
 //! runs) nothing is generated.
 // a host build script: the stack rule of the glue (design 2.4) is for the device
@@ -27,7 +27,7 @@ for i, (url, path) in enumerate(files):
     if ext not in g.CONTENT_TYPES:
         raise SystemExit("gen_web_assets: unsupported file type: " + path)
     with open(path, "rb") as f:
-        gz = g.gzip_bytes(f.read())
+        gz = g.gzip_bytes(g.minify(ext, f.read()))
     total += len(gz)
     name = os.path.join(out, "web_asset_%d.gz" % i)
     with open(name, "wb") as f:

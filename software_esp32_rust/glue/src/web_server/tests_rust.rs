@@ -658,8 +658,31 @@ fn answers_without_content_carry_no_content_type() {
     assert!(r.headers.is_empty());
 }
 
+/// A dashboard source as the image embeds it (`minify` of gen_web_assets.py): its lines without
+/// indentation, without the blank ones and without those that are one comment.
+#[cfg(feature = "dashboard")]
+fn minified(ext: &str, src: &[u8]) -> Vec<u8> {
+    let mut out = String::new();
+    let text = std::str::from_utf8(src).unwrap();
+    for line in text.split('\n').map(|l| l.trim_matches([' ', '\t', '\r'])) {
+        let comment = match ext {
+            "js" => line.starts_with("//"),
+            "css" => {
+                line.starts_with("/*") && line.ends_with("*/") && line.matches("*/").count() == 1
+            }
+            _ => false,
+        };
+        if !line.is_empty() && !comment {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
 /// The table of the firmware (`--features vdm-esp-glue/dashboard`): every file of the dashboard,
-/// gzip as gen_web_assets.py writes it (the trailer proves the source), its ETag, served.
+/// minified and gzip as gen_web_assets.py writes it (the trailer proves the source), its ETag,
+/// served.
 #[cfg(feature = "dashboard")]
 #[test]
 fn the_dashboard_is_every_file_of_web_gzipped_with_its_etag() {
@@ -678,7 +701,9 @@ fn the_dashboard_is_every_file_of_web_gzipped_with_its_etag() {
     assert_eq!(paths, files);
     let mut total = 0;
     for a in DASHBOARD {
-        let src = std::fs::read(dir.join(&a.path[1..])).unwrap();
+        let ext = a.path.rsplit('.').next().unwrap();
+        let src = minified(ext, &std::fs::read(dir.join(&a.path[1..])).unwrap());
+        assert!(!src.is_empty(), "{}", a.path);
         let d = a.data;
         let n = d.len();
         // magic, deflate, no flags, mtime 0, XFL 2 (level 9), OS 255 (Python's gzip)
@@ -691,7 +716,6 @@ fn the_dashboard_is_every_file_of_web_gzipped_with_its_etag() {
         assert_eq!(d[n - 8..n - 4], crc32(&src, 0).to_le_bytes(), "{}", a.path);
         assert_eq!(d[n - 4..], (src.len() as u32).to_le_bytes(), "{}", a.path);
         assert_eq!(a.etag, format!("\"{:08x}\"", crc32(d, 0)));
-        let ext = a.path.rsplit('.').next().unwrap();
         let want = match ext {
             "html" => "text/html; charset=utf-8",
             "js" => "application/javascript; charset=utf-8",
