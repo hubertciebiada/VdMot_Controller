@@ -1,15 +1,14 @@
-//! esp_http_server (GLUE-DESIGN-ESP.md 4.1): `EspHttpServer` starts and owns the server, one raw
-//! catch-all handler (`/*`, any method) wraps each `httpd_req_t` into the `HttpRequest` port and
-//! hands it to the web server. Responses go out as AsyncWebServer framed them
+//! esp_http_server (GLUE-DESIGN-ESP.md 4.1): `httpd_start` with the configuration `EspHttpServer`
+//! of esp-idf-svc 0.53.0 would pass (that wrapper keeps maps of sessions and handlers for its
+//! own handler types, 6 KB that one raw handler does not use); one raw catch-all handler (`/*`,
+//! any method) wraps each `httpd_req_t` into the `HttpRequest` port and hands it to the web
+//! server. Responses go out as AsyncWebServer framed them
 //! (`http_parse::response_head`) through `httpd_send`: `httpd_resp_send` always writes a
 //! Content-Type line (204 and 304 have none) and sends every header in pieces. A request the web
 //! server leaves unanswered (client gone or stalled) closes its connection (ESP_FAIL).
 
 use core::ffi::{c_void, CStr};
 
-use esp_idf_svc::hal::cpu::Core;
-use esp_idf_svc::handle::RawHandle;
-use esp_idf_svc::http::server::{Configuration, EspHttpServer};
 use esp_idf_svc::sys;
 use vdm_esp_glue::http_parse::{chunk_size_line, response_head, CHUNK_LINE_MAX, CRLF, LAST_CHUNK};
 use vdm_esp_glue::port::{BodyRead, HttpMethod, HttpRequest, HttpServer};
@@ -30,7 +29,8 @@ pub trait Serve: Sync {
 /// The HTTP server port: started by the app thread once the network has an address.
 pub struct HttpServerPort {
     serve: &'static &'static dyn Serve,
-    server: Option<EspHttpServer<'static>>,
+    /// The handle of the running server (never stopped).
+    server: Option<sys::httpd_handle_t>,
 }
 
 // SAFETY: the server is started and kept by the app thread only (never stopped); the handler
@@ -57,30 +57,45 @@ impl HttpServer for HttpServerPort {
         unsafe {
             sys::esp_log_level_set(c"httpd_txrx".as_ptr(), sys::esp_log_level_t_ESP_LOG_ERROR)
         };
-        let conf = Configuration {
-            http_port: 80,
-            core: Some(Core::Core0),
+        // HTTPD_DEFAULT_CONFIG() as esp-idf-svc fills it: priority 5, internal 8-bit memory for the
+        // task, control port 32768, a backlog of 5, 5 s to receive and to send; no keep-alive, no
+        // linger, no context and no socket hooks (httpd closes a socket itself), 0 for the header
+        // and URI limits (httpd then takes CONFIG_HTTPD_MAX_REQ_HDR_LEN and _URI_LEN). Ours: core 0,
+        // the stack and the connections of the glue, one handler, wildcard matching, the least
+        // recently used connection makes room for a new one.
+        let conf = sys::httpd_config_t {
+            task_priority: 5,
+            task_caps: sys::MALLOC_CAP_INTERNAL | sys::MALLOC_CAP_8BIT,
             stack_size: vdm_esp_glue::app::HTTPD_STACK_BYTES as usize,
-            max_open_sockets: vdm_esp_glue::web_server::MAX_CONNECTIONS,
+            core_id: 0,
+            server_port: 80,
+            ctrl_port: 32768,
+            max_open_sockets: vdm_esp_glue::web_server::MAX_CONNECTIONS as u16,
             max_uri_handlers: 1,
             max_resp_headers: 8,
+            backlog_conn: 5,
             lru_purge_enable: true,
-            uri_match_wildcard: true,
-            keep_alive: None,
+            recv_wait_timeout: 5,
+            send_wait_timeout: 5,
+            uri_match_fn: Some(sys::httpd_uri_match_wildcard),
             ..Default::default()
         };
-        let Ok(server) = EspHttpServer::new(&conf) else {
+        let mut server: sys::httpd_handle_t = core::ptr::null_mut();
+        // SAFETY: a configuration and a handle that live for the call.
+        if unsafe { sys::httpd_start(&mut server, &conf) } != sys::ESP_OK {
             return false;
-        };
+        }
         let uri = sys::httpd_uri_t {
             uri: c"/*".as_ptr(),
             method: HTTP_ANY,
             handler: Some(handle_request),
             user_ctx: self.serve as *const &'static dyn Serve as *mut c_void,
         };
-        // SAFETY: a running server; the context lives forever. A refused registration drops
-        // (stops) the server: the next start tries again.
-        if unsafe { sys::httpd_register_uri_handler(server.handle(), &uri) } != sys::ESP_OK {
+        // SAFETY: a running server; the context lives forever. A refused registration stops the
+        // server: the next start tries again.
+        if unsafe { sys::httpd_register_uri_handler(server, &uri) } != sys::ESP_OK {
+            // SAFETY: the handle of the server started above.
+            unsafe { sys::httpd_stop(server) };
             return false;
         }
         self.server = Some(server);

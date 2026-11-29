@@ -200,7 +200,7 @@ instantiation in the firmware, one in the tests). Only `HttpRequest` is passed a
 | Nvs | raw `nvs_*` of the default partition for everything (`EspNvs` adds nothing the port needs, and its `set_blob` erases the key before writing: a power cut in between would lose the old `cfg`): `nvs_flash_init` by `main` (§6.4; on `NO_FREE_PAGES` / `NEW_VERSION_FOUND` `nvs_flash_erase` and init again, as Arduino's `initArduino`, any other error leaves the partition alone), `nvs_open`, `nvs_get_u8` … `nvs_get_i64`, `nvs_set_*` + `nvs_commit`, `nvs_get_blob` (length with a null buffer), `nvs_set_blob` + `nvs_commit`, `nvs_get_str` through a heap buffer of the string's size (strings are bytes, not necessarily UTF-8), `nvs_erase_key`/`nvs_erase_all` + `nvs_commit`; keys and namespaces as C strings in a 16-byte stack buffer |
 | Fs | raw `esp_vfs_littlefs_register(&esp_vfs_littlefs_conf_t { base_path: "/littlefs", partition_label: "spiffs", format_if_mount_failed: 0 })`, `esp_littlefs_format("spiffs")`, `esp_littlefs_info("spiffs")`; component `joltwallet/littlefs` 1.22.3 through `[[package.metadata.esp-idf-sys.extra_components]]`; files through `std::fs` with the path "/littlefs" + the glue's path in a 160-byte stack buffer (`open()`/`write()` reach `lfs_file_*` directly: no stdio buffer, LittleFS's 512 B cache per open file); `std::fs::read_dir` for `list`; `remove` tries `remove_file`, then `remove_dir` |
 | TcpConnector, TcpStream, Udp | `std::net::TcpStream::connect_timeout` after `ToSocketAddrs` (lwIP DNS); the socket stays blocking with `set_write_timeout(10 s)` and `set_nodelay(true)` (WiFiClient); reads and `connected` use `esp_idf_sys::lwip_recv(fd, .., MSG_DONTWAIT)` (with `MSG_PEEK` for `connected`) on the raw fd, `EWOULDBLOCK` = empty / still connected; `close` shuts the socket down and drops it; `std::net::UdpSocket` bound once in `main` (after `NetifStack::initialize()`: lwIP must exist before the first socket), `send_to` |
-| HttpServer, HttpRequest | `http::server::EspHttpServer::new(&Configuration { http_port: 80, stack_size, core: Some(Core::Core0), max_open_sockets: 4, max_uri_handlers: 1, lru_purge_enable: true, uri_match_wildcard: true, keep_alive: None, .. })` owns the server; the catch-all handler is registered on its raw handle with `esp_idf_sys::httpd_register_uri_handler(server.handle(), &httpd_uri_t { uri: c"/*", method: HTTP_ANY (INT_MAX), .. })` and works on `*mut httpd_req_t`: `httpd_req_get_hdr_value_len` + `_str` through a 257-byte buffer (a value is read as at most its first 256 bytes: the web server reads no more of any header), `req.uri`, `req.method` (GET, POST, DELETE, else Other), `req.content_len`, `httpd_req_recv` (`End` once Content-Length bytes arrived, also for an empty buffer; `HTTPD_SOCK_ERR_TIMEOUT` = Timeout; 0 or another error = Closed), `httpd_req_to_sockfd` + `lwip_getpeername`/`lwip_getsockname`. Responses go out as AsyncWebServer framed them, built by `glue::http_parse::response_head` (status line with its reason phrase, Content-Length, Content-Type unless empty, the handler's headers, `Accept-Ranges: none`; chunked: `Transfer-Encoding: chunked` and `chunk_size_line`) and sent with `httpd_send` in a loop; HEAD gets the head only. Not `httpd_resp_send`: it always writes a Content-Type line (204 and 304 have none) and sends every header in pieces. A request the web server leaves unanswered, or a send that fails, returns `ESP_FAIL` (the server closes the connection). The log tag `httpd_txrx` is set to errors only: a client that resets its connection is no fault. `EspHttpConnection` is not used (§4.1) |
+| HttpServer, HttpRequest | raw `esp_idf_sys::httpd_start(&mut handle, &httpd_config_t { server_port: 80, stack_size, core_id: 0, max_open_sockets: 4, max_uri_handlers: 1, lru_purge_enable: true, uri_match_fn: Some(httpd_uri_match_wildcard), .. })` (§4.1; up to 2.2.15 `http::server::EspHttpServer::new` made that call); the catch-all handler is registered with `esp_idf_sys::httpd_register_uri_handler(handle, &httpd_uri_t { uri: c"/*", method: HTTP_ANY (INT_MAX), .. })` and works on `*mut httpd_req_t`: `httpd_req_get_hdr_value_len` + `_str` through a 257-byte buffer (a value is read as at most its first 256 bytes: the web server reads no more of any header), `req.uri`, `req.method` (GET, POST, DELETE, else Other), `req.content_len`, `httpd_req_recv` (`End` once Content-Length bytes arrived, also for an empty buffer; `HTTPD_SOCK_ERR_TIMEOUT` = Timeout; 0 or another error = Closed), `httpd_req_to_sockfd` + `lwip_getpeername`/`lwip_getsockname`. Responses go out as AsyncWebServer framed them, built by `glue::http_parse::response_head` (status line with its reason phrase, Content-Length, Content-Type unless empty, the handler's headers, `Accept-Ranges: none`; chunked: `Transfer-Encoding: chunked` and `chunk_size_line`) and sent with `httpd_send` in a loop; HEAD gets the head only. Not `httpd_resp_send`: it always writes a Content-Type line (204 and 304 have none) and sends every header in pieces. A request the web server leaves unanswered, or a send that fails, returns `ESP_FAIL` (the server closes the connection). The log tag `httpd_txrx` is set to errors only: a client that resets its connection is no fault. `EspHttpConnection` is not used (§4.1) |
 | Ota | raw `esp_idf_sys::esp_ota_*`: `esp_ota_get_running_partition`, `esp_ota_get_next_update_partition(null)`, `esp_ota_get_partition_description` (`AppId` = `app_elf_sha256[..8]`; `None` without a readable descriptor), `esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, ..)`, `esp_ota_write`, `esp_ota_end` (image + SHA-256 check), `esp_ota_set_boot_partition` (checks the image before otadata; `set_boot(address)` finds the slot among the running and the other one), `esp_ota_abort`, `esp_ota_mark_app_valid_cancel_rollback` (error ignored); `esp_image_verify(ESP_IMAGE_VERIFY_SILENT, ..)` for `verify` and once for `running_image_size` (cached). Not `ota::EspOta`: its `initiate_update` erases the whole slot up front (`OTA_SIZE_UNKNOWN`, seconds of blocking in the HTTP handler; Arduino's `Update` erased per sector) and it cannot select an arbitrary slot |
 | Md5 | ROM MD5: `esp_idf_sys::esp_rom_md5_init/update/final` |
 | System | `esp_idf_hal::reset::restart()`; `esp_idf_sys::esp_reset_reason()` (numbers 1..10 as in IDF 4.4); `heap_caps_get_free_size / get_minimum_free_size / get_largest_free_block(MALLOC_CAP_8BIT)`; `xTaskGetHandle` + `uxTaskGetStackHighWaterMark` (bytes on ESP-IDF); `esp_efuse_mac_get_default` |
@@ -235,7 +235,7 @@ and the glue feeds the watchdog inside long passes as the C++ does (MQTT after e
 | `stm` | main | 1 | 5 | 8192 | 6,000 | 6656 (2676) | yes | 2 ms | D§3 `stm` |
 | `app` | main | 1 | 3 | 10240 | 8,060 | 7168 (3136) | yes | 100 ms | D§3 `app`, HTTP server start, boot guard confirm and switch |
 | `mqtt` | main | 1 | 2 | 16384 | 12,532 (a discovery run) | 7168 (3200) | yes, also after every publish | 20 / 100 / 500 ms | D§3 `mqtt` |
-| `httpd` | `EspHttpServer` | 0 | 5 (fixed, §4.1) | 15360 | 11,868 (a config save) | `async_tcp` 8960 (3532) | no: it blocks in `select()` for hours | event driven | every HTTP handler, uploads, log download |
+| `httpd` | `httpd_start` | 0 | 5 (fixed, §4.1) | 15360 | 11,868 (a config save) | `async_tcp` 8960 (3532) | no: it blocks in `select()` for hours | event driven | every HTTP handler, uploads, log download |
 | `sys_evt` | ESP-IDF | 0 | 20 | 3072 = 2560 + 512 (`CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072`: with nano printf ESP-IDF adds no 512) | 960 | 2560 (1076) | no | event driven | the adapters' ETH/WiFi/IP event callbacks (atomics only); `arduino_events` (4096 B) is gone |
 | `tiT` | lwIP | 0 | 18 | 3072 = 2560 + 512 (`CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=3072`, as 2.1.7) | 1,440 | 3072 (1736) | no | event driven | lwIP, DHCP, SNTP callback |
 | `esp_timer` | ESP-IDF | 0 | 22 | 3584, the default of `CONFIG_ESP_TIMER_TASK_STACK_SIZE` (4096 before nano printf) | not watched | 4608 (784) | no | | boot deadline timer |
@@ -412,24 +412,28 @@ Arduino libraries. All of it moves into the glue modules above and is tested the
 
 ### 4.1 Server
 
-`EspHttpServer` starts and owns the server. Its connection API (`fn_handler`, `EspHttpConnection`)
-is not used: in 0.53.0 it sends every non-empty response chunked and drops a `Content-Length`
-header (the C++ answers carry Content-Length), its `read` panics once a response was initiated, and
-a raw `httpd_resp_send` inside one of its handlers would be followed by the wrapper's closing chunk.
-So the adapter registers one raw handler on `server.handle()` (§1.2); the handler wraps the
-`httpd_req_t` into the `HttpRequest` port and calls `Web::handle`.
+`httpd_start` starts the server; it is never stopped. Up to 2.2.15 `EspHttpServer` of
+esp-idf-svc 0.53.0 made that call and owned the handle. Since 2.2.16 the adapter fills the
+`httpd_config_t` itself, with the values the wrapper passed: the wrapper keeps maps of sessions
+and of handlers for its own handler types, 9.5 KB of the image that one raw handler does not use.
+Its connection API (`fn_handler`, `EspHttpConnection`) was never used: in 0.53.0 it sends every
+non-empty response chunked and drops a `Content-Length` header (the C++ answers carry
+Content-Length), its `read` panics once a response was initiated, and a raw `httpd_resp_send`
+inside one of its handlers would be followed by the wrapper's closing chunk. So the adapter
+registers one raw handler on the handle (§1.2); the handler wraps the `httpd_req_t` into the
+`HttpRequest` port and calls `Web::handle`.
 
-| `Configuration` field (→ `httpd_config_t`) or sdkconfig | Value | Why |
+| `httpd_config_t` field or sdkconfig | Value | Why |
 |---|---|---|
-| `http_port` | 80 | |
-| `core` | `Some(Core::Core0)` | `async_tcp`'s core; stm/app/mqtt keep core 1 |
-| task priority | 5, fixed by `EspHttpServer` (`async_tcp` had 3) | on core 0 only the ping tasks and the idle task run below it |
-| `stack_size`, `task_caps` | 15360 (§2.1), internal 8-bit (default) | every handler runs here |
-| `max_open_sockets` | 4 (default) | the connection cap of 2.1.3 (`VDM_MAX_CONN`) |
-| `lru_purge_enable` | true (default) | a fifth client closes the least recently used session instead of waiting for a dropped SYN to be retried |
-| backlog, `recv_wait_timeout`, `send_wait_timeout` | 5, 5 s, 5 s, fixed by `EspHttpServer` | connections wait in the backlog while a long request runs; the timeouts bound a stalled client (§4.7) |
-| `uri_match_wildcard`, handler | true; one raw `httpd_uri_t { uri: "/*", method: HTTP_ANY }` | routing stays with core `matchApiRoute` / `matchLegacyRoute`, so every method gets the firmware's own JSON 404/405 |
-| `max_uri_handlers`, `max_resp_headers` | 1, 8 (default) | at most 4 response headers are used |
+| `server_port`, `ctrl_port` | 80, 32768 (the wrapper's default) | |
+| `core_id` | 0 | `async_tcp`'s core; stm/app/mqtt keep core 1 |
+| `task_priority` | 5, as `EspHttpServer` set it (`async_tcp` had 3) | on core 0 only the ping tasks and the idle task run below it |
+| `stack_size`, `task_caps` | 15360 (§2.1), internal 8-bit | every handler runs here |
+| `max_open_sockets` | 4 | the connection cap of 2.1.3 (`VDM_MAX_CONN`) |
+| `lru_purge_enable` | true | a fifth client closes the least recently used session instead of waiting for a dropped SYN to be retried |
+| `backlog_conn`, `recv_wait_timeout`, `send_wait_timeout` | 5, 5 s, 5 s, as `EspHttpServer` set them | connections wait in the backlog while a long request runs; the timeouts bound a stalled client (§4.7) |
+| `uri_match_fn`, handler | `httpd_uri_match_wildcard`; one raw `httpd_uri_t { uri: "/*", method: HTTP_ANY }` | routing stays with core `matchApiRoute` / `matchLegacyRoute`, so every method gets the firmware's own JSON 404/405 |
+| `max_uri_handlers`, `max_resp_headers` | 1, 8 | at most 4 response headers are used |
 | `keep_alive` | `None` | TCP keep-alive probes off, as in C++ |
 | `CONFIG_HTTPD_MAX_REQ_HDR_LEN`, `CONFIG_HTTPD_MAX_URI_LEN` | 1024, 512 (defaults) | larger requests get the server's own 431 / 414 (§4.7) |
 | `CONFIG_LWIP_MAX_SOCKETS` | 16 (Arduino-ESP32 2.0.7) | ≥ `max_open_sockets` + 3 (checked by `httpd_start`) + MQTT, syslog, self-check, ping |
@@ -506,7 +510,9 @@ received chunk so the idle task of core 0 runs during long flash writes (TWDT id
   matching `If-None-Match` gets `304` (Content-Length 0); otherwise `200` with `Content-Encoding:
   gzip`, `ETag`, `Cache-Control: no-cache`, sent from flash without a copy. *Implementation:* no
   `--rust` mode; `glue/build.rs` (feature `dashboard`) imports `gen_web_assets.py` and calls its
-  functions (`collect`, `gzip_bytes`, the content types, the budget).
+  functions (`collect`, `minify`, `gzip_bytes`, the content types, the budget). Since 2.2.16 a
+  file is minified before gzip (no indentation, no blank lines, no lines that are one comment),
+  so its bytes and ETag are no longer those of the C++ header.
 - 410 table and legacy aliases: core `legacy_http`, answered before the guard and the body.
 - `GET /api/log`: one download at a time (409 `busy`), `logger.request_flush()`, then
   `begin_chunked` and `chunk` (Transfer-Encoding chunked as in C++, the chunk framing of

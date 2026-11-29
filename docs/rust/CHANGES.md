@@ -92,9 +92,51 @@ stay equal.
   their own magic, version and CRC; an older version ignores them, and a factory reset drops them.
   Neither is part of `/api/config`.
 - RAM: the camera topics are a boot block of 1152 B on the heap; a save takes one transient block
-  of 1162 B. The image grows by 12,944 B to 1,226,912 B, 1,888 B under its budget of 1,228,800 B.
+  of 1162 B. The flow layer and the regulator add 12,944 B to the image: 1,226,912 B, 1,888 B under
+  its budget of 1,228,800 B, before the changes of the next section.
 - `tools/mock_api.py` has the two new routes, reads a rotameter per loop with the flow scenario and
   shows `lpm`, `over` and `refDelta` as the firmware does.
+
+### ESP32: a smaller image
+
+The image is 1,080,080 B: 146,832 B less than with the changes above, 133,888 B less than
+2.2.15, and 148,720 B under its budget of 1,228,800 B. Measured in three builds: the first six
+items below together 121,824 B, the C float formats 15,472 B, the HTTP server 9,536 B.
+
+- **WiFi without WPA3 and OWE** (`CONFIG_ESP_WIFI_ENABLE_WPA3_SAE` and
+  `CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA` off). SAE and OWE alone held the elliptic-curve,
+  big-number and key-parsing code of mbedTLS in the image. The station joins WPA2-PSK networks,
+  WPA2/WPA3 mixed ones as WPA2, and open ones. A WPA3-only network and an OWE ("enhanced open")
+  one it does not join: a controller that reached its network that way up to 2.2.15 stays without
+  WiFi. Ethernet is not affected.
+- Decimal text to a float is core `dec_float`: one exact path of integer arithmetic, rounded to
+  nearest with ties to even. It replaces `str::parse` of `core`, whose tables and code were
+  17 KB, in the three places that read a number: a JSON number of a config, the read-back of an
+  exported float, the payload of an MQTT target. The results are the same bit for bit (the tests
+  compare it with the standard library over the edges of a double and of a single and over
+  random texts); a text of more than 40 bytes is infinite for a config as before.
+- ESP-IDF's argument and state checks are silent (`CONFIG_COMPILER_OPTIMIZATION_CHECKS_SILENT`):
+  a failed check of a driver returns its error code without a line on the serial console. The
+  firmware's own log lines, ESP-IDF's other warnings and errors and the panic dump stay.
+- No termios calls on the console UART (`CONFIG_VFS_SUPPORT_TERMIOS` off).
+- The source paths of the panic locations lose the directories of the build container
+  (`--remap-path-prefix`): a panic names `glue/src/storage.rs:120` or
+  `library/core/src/option.rs:2175`.
+- The dashboard is minified before gzip (`minify` of `tools/gen_web_assets.py`: no indentation,
+  no blank lines, no lines that are one comment; every other line and its line break stay):
+  44,702 B instead of 48,615 B. The ETags change with the bytes. The browser shows the scripts
+  without indentation and comments; the sources are `software_esp32_rust/web`, and
+  `tools/mock_api.py` serves them as they are.
+- No floating point in the C library's printf and scanf: the firmware defines `_printf_float`
+  and `_scanf_float` itself (`firmware/src/adapters/libc_float.rs`), so newlib's float formats
+  and its decimal conversion are not linked. No format text of the image has a `%f`, `%e` or
+  `%g`; one that had would end its line there.
+- The HTTP server is started by `httpd_start` with the configuration `EspHttpServer` of
+  esp-idf-svc 0.53.0 passed; the wrapper and its maps of sessions and handlers leave the image
+  ([GLUE-DESIGN-ESP.md §4.1](GLUE-DESIGN-ESP.md#41-server)).
+- Not done: the DHCP server of lwIP stays (`CONFIG_LWIP_DHCPS` off does not link, `EspNetif::new`
+  of esp-idf-svc 0.53.0 names `esp_netif_dhcps_option`).
+- The QEMU harness compares the dashboard files it is served with the minified sources.
 
 ## 2.2.15-revamped
 
