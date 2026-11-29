@@ -19,6 +19,7 @@ use crate::common::{
     parse_ipv4, parse_one_wire_id, parse_uint, OneWireId, Text, TextBuf, ITEM_NAME_MAX,
     STATION_NAME_MAX, TEMP_SLOT_COUNT, UNIT_MAX, VALVE_COUNT, VOLT_SLOT_COUNT,
 };
+use crate::dec_float;
 use crate::failsafe::{
     FAILSAFE_HOLD, FAILSAFE_PCT_DEFAULT, FAILSAFE_TIMEOUT_DEFAULT_MIN, FAILSAFE_TIMEOUT_MAX_MIN,
     FAILSAFE_TIMEOUT_MIN_MIN,
@@ -1734,7 +1735,7 @@ fn is_json_number(s: &[u8]) -> bool {
 }
 
 /// Longest number text that is converted; longer ones count as infinite.
-const NUMBER_TEXT_MAX: usize = 40;
+const NUMBER_TEXT_MAX: usize = dec_float::TEXT_MAX;
 
 /// JSON number text -> double (correctly rounded, as glibc strtod). Texts longer than
 /// [`NUMBER_TEXT_MAX`] count as +infinity (every numeric key rejects them); None when not a JSON
@@ -1746,7 +1747,7 @@ fn number_from_text(s: &[u8]) -> Option<f64> {
     if s.len() > NUMBER_TEXT_MAX {
         return Some(f64::INFINITY);
     }
-    core::str::from_utf8(s).ok()?.parse().ok()
+    dec_float::parse_f64(s)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2033,10 +2034,6 @@ pub struct ApplyInfo {
     pub net_trial: bool,
 }
 
-fn parse_f32(s: &[u8]) -> Option<f32> {
-    core::str::from_utf8(s).ok()?.parse().ok()
-}
-
 /// Shortest decimal (0..6 places) that reads back as the same float.
 fn write_float(jw: &mut JsonWriter<'_>, v: f32) {
     if !v.is_finite() {
@@ -2049,7 +2046,7 @@ fn write_float(jw: &mut JsonWriter<'_>, v: f32) {
     let mut n = 0;
     for d in 0..=6 {
         n = format_f64_fixed(f64::from(v), d, &mut tmp);
-        if parse_f32(tmp.get(..n).unwrap_or_default()) == Some(v) {
+        if dec_float::parse_f32(tmp.get(..n).unwrap_or_default()) == Some(v) {
             break;
         }
     }

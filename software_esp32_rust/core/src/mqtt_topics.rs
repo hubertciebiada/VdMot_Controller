@@ -8,6 +8,7 @@ use crate::common::{
     VALVE_COUNT,
 };
 use crate::config::MqttMode;
+use crate::dec_float;
 use crate::flow_layer::flow_target_allowed;
 use crate::valve_model::valve_status_text;
 
@@ -927,10 +928,7 @@ pub fn parse_target_payload(p: &[u8]) -> Result<u8, TargetPayload> {
     for (d, &c) in num.iter_mut().zip(s) {
         *d = if c == b',' { b'.' } else { c };
     }
-    let v = num
-        .get(..s.len())
-        .and_then(|n| core::str::from_utf8(n).ok())
-        .and_then(|t| t.parse::<f64>().ok());
+    let v = num.get(..s.len()).and_then(dec_float::parse_f64);
     v.and_then(round_target_percent)
         .ok_or(TargetPayload::OutOfRange)
 }

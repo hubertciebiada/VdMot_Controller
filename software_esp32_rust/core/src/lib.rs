@@ -10,6 +10,7 @@ extern crate std;
 pub mod calib_schedule;
 pub mod common;
 pub mod config;
+pub mod dec_float;
 pub mod event_limiter;
 pub mod event_log;
 pub mod factory_reset;
