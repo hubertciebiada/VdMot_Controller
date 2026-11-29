@@ -403,6 +403,44 @@ fn mapping_the_reference_side_changes_nothing_the_curve_counts_from_the_closed_s
     assert_eq!(flow_counts(&o, 999), 888);
 }
 
+#[test]
+fn mapping_the_flow_of_a_position_and_the_curve_counts_of_a_gain_round_to_the_nearest() {
+    // One pulse into a segment of 3 pulses and 1 ml/min is a third of it: 0, and two pulses 1.
+    let mut c = FlowConfig {
+        count: 3,
+        ..FlowConfig::DEFAULT
+    };
+    c.points[0] = FlowPoint {
+        counts: 100,
+        flow_ml: 0,
+    };
+    c.points[1] = FlowPoint {
+        counts: 200,
+        flow_ml: 500,
+    };
+    c.points[2] = FlowPoint {
+        counts: 203,
+        flow_ml: 501,
+    };
+    assert_eq!(curve_flow(&c, 201), 500);
+    assert_eq!(curve_flow(&c, 202), 501);
+    // A gain of 1.5: one corrected pulse is 0.67 of a curve pulse, which is 1.
+    let mut g = FlowConfig {
+        count: 2,
+        gain_milli: 1500,
+        ..FlowConfig::DEFAULT
+    };
+    g.points[0] = FlowPoint {
+        counts: 0,
+        flow_ml: 100,
+    };
+    g.points[1] = FlowPoint {
+        counts: 10,
+        flow_ml: 1100,
+    };
+    assert_eq!(counts_flow(&g, 1), 200);
+}
+
 // ================================================================ blob
 
 /// The blob as Rust 2.2.8 .. 2.2.13 wrote it, built by hand.
