@@ -649,6 +649,13 @@ pub struct RegOutput {
     pub step: i32,
 }
 
+/// `part`, or `min` towards the error `err` where `part` is shorter than that or points the other
+/// way. `err` is past the dead band, so its sign is 1 or -1.
+fn least_step(part: i32, err: i32, min: i32) -> i32 {
+    let sign = err.signum();
+    (part * sign).max(min) * sign
+}
+
 /// The step a reading asks for. The curve gives the pulses between the flow that was read and
 /// the target, so the step does not depend on where the valve is believed to stand:
 /// - no number (a frame the camera could not read): no step;
@@ -717,11 +724,7 @@ pub fn regulate(i: &RegInput<'_>, st: &mut RegState) -> RegOutput {
                     let halved = if st.flips >= 2 { 2 } else { 1 };
                     (whole * i32::from(p.gain_pct) / 100 / halved).clamp(-max, max)
                 };
-                if part * err.signum() < min {
-                    err.signum() * min
-                } else {
-                    part
-                }
+                least_step(part, err, min)
             }
         }
         // past the scale (no number is the early return)
