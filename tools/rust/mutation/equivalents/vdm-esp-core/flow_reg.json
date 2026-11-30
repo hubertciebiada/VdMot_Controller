@@ -1,0 +1,8 @@
+[
+ {"file": "core/src/flow_reg.rs", "function": "regulate",
+  "mutation": "replace < with <= in regulate",
+  "reason": "a step whose size along the error equals the smallest step: both branches give that step, the error's sign times `min`"},
+ {"file": "core/src/flow_reg.rs", "function": "regulate",
+  "mutation": "replace * with / in regulate",
+  "reason": "`part * err.signum()`: the error is past the dead band there, so its sign is 1 or -1, and dividing by it is multiplying by it"}
+]

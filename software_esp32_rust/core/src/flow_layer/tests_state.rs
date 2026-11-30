@@ -2531,3 +2531,37 @@ fn a_valve_at_a_percentage_of_its_stroke_is_not_regulated_and_a_frame_without_a_
     assert_eq!(stm.next(&mut f), mv(0, MoveDir::Close, 2000, 34));
     assert_eq!((f.view(0).counts, f.view(0).target_counts), (2000, 0));
 }
+
+#[test]
+fn a_layer_the_stm_does_not_support_shows_no_position_of_a_valve_it_placed() {
+    let (_stm, mut f) = adopted(&loop_cfg(), 1000);
+    let v = f.view(0);
+    assert_eq!(
+        (v.state, v.known, v.counts, v.pct),
+        (FlowState::Held, true, 888, 37)
+    );
+    // the count stays in the layer for the day the STM supports it again, the view hides it
+    f.set_supported(false);
+    let v = f.view(0);
+    assert_eq!(
+        (v.state, v.known, v.counts, v.pct, v.last_valid),
+        (FlowState::Unsupported, false, 0, 0, false)
+    );
+}
+
+#[test]
+fn a_new_target_by_the_reading_starts_where_a_move_of_the_stm_left_the_valve() {
+    let c = loop_cfg();
+    // The STM moved the held valve 20 pulses further open by itself, and the layer has not
+    // looked since. 0.7 l/min is read a minute later, then 2.0 l/min is asked for: 195 pulses
+    // above the position of 0.7, counted from 908, where the valve stands.
+    let (mut stm, mut f, _) = regulated();
+    stm.moved(0, MoveDir::Open, 20, 20, StopReason::Target);
+    stm.read(&mut f, 0, Reading::Flow(700));
+    stm.flow(&c, 0, 2000);
+    assert_eq!(stm.next(&mut f), mv(0, MoveDir::Open, 195, 30));
+    assert_eq!(f.view(0).target_counts, 1103);
+    stm.done(&mut f, 0, MoveDir::Open, 195);
+    let v = f.view(0);
+    assert_eq!((v.known, v.counts), (true, 1103));
+}

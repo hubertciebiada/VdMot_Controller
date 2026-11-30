@@ -1464,3 +1464,46 @@ fn flow_target_json_one_member_0_or_a_step_of_the_scale_above_qmax_it_is_clipped
         assert_eq!(ok(body), Err(err), "{body}");
     }
 }
+
+#[test]
+fn a_json_string_ends_at_its_quote_and_an_escape_hides_one_byte() {
+    // an escaped quote right at the start of the text
+    let mut cur = Cursor::new(b"\"\\\"x\" rest");
+    assert_eq!(cur.string(), Some(&b"\\\"x"[..]));
+    assert!(cur.take(b' '));
+    // an escaped backslash before the closing quote: the string ends there, not at a later quote
+    let mut cur = Cursor::new(b"  \"ab\\\\\" , \"tail\"");
+    cur.ws();
+    assert_eq!(cur.string(), Some(&b"ab\\\\"[..]));
+    cur.ws();
+    assert!(cur.take(b','));
+    // no closing quote, a control character, no opening quote
+    assert_eq!(Cursor::new(b"\"ab\\\"").string(), None);
+    assert_eq!(Cursor::new(b"\"a\nb\"").string(), None);
+    assert_eq!(Cursor::new(b"ab\"").string(), None);
+}
+
+#[test]
+fn a_request_names_its_valve_whatever_it_asks_for() {
+    let target = FlowRequest::SetTarget { valve: 3, pct: 40 };
+    let moved = FlowRequest::Move {
+        valve: 7,
+        dir: MoveDir::Open,
+        counts: 120,
+        max_ma: 30,
+    };
+    let keep = FlowRequest::Keep {
+        valve: 11,
+        on: true,
+    };
+    assert_eq!((target.valve(), moved.valve(), keep.valve()), (3, 7, 11));
+}
+
+#[test]
+fn the_layer_says_whether_the_stm_supports_it() {
+    let mut f = FlowLayer::new();
+    f.set_supported(true);
+    assert!(f.supported());
+    f.set_supported(false);
+    assert!(!f.supported());
+}
