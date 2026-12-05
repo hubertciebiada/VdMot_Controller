@@ -2,21 +2,63 @@
 
 ## VdMot Revamped: this fork
 
-VdMot Revamped is an unofficial, independently maintained firmware for the VdMot Controller: the
-ESP32 (WT32-ETH01) and the STM32 BlackPill (F401, F411), in Rust since 2.2.0. It is a fork of
-VdMot_Controller by Lenti84 and SurfGargano. The upstream project does not support it.
+VdMot Revamped is an unofficial firmware for the VdMot Controller: the ESP32 (WT32-ETH01) and the
+STM32 BlackPill (F401, F411), in Rust since 2.2.0. It is a fork of VdMot_Controller by Lenti84 and
+SurfGargano. The upstream project does not support it.
 
-- **Download:** [latest release](https://github.com/hubertciebiada/VdMot_Controller/releases/latest)
+**Status: finished.** The fork does what one installation needs, the author's own, and is not
+developed further. Fork it and change what you need.
+
+- **Download:** the
+  [latest release](https://github.com/hubertciebiada/VdMot_Controller/releases/latest),
+  2.2.15-revamped. The branch `revamped-rust` holds 2.2.16-revamped, which has no release
+  ([docs/rust/CHANGES.md](docs/rust/CHANGES.md)).
 - **Install, update, way back:** [docs/rust/INSTALL.md](docs/rust/INSTALL.md)
-- **What it adds:**
-  - valve targets in l/min from a measured flow curve per loop, optional and off by default;
-  - a failsafe position when the regulator goes silent, on the STM, also with a dead ESP;
-  - targets and calibrations that survive restarts;
-  - a new dashboard with an event log and diagnostics;
-  - a trial of every new ESP image with a way back, a checked STM flash from the dashboard;
-  - MQTT and Home Assistant discovery, compatible with the legacy topics.
-- **What it does not build:** RS485, Modbus, CAN and the DS2482 are not part of VdMot Revamped. The
-  PI controller, the window logic and the alarms of the original ESP firmware are gone too.
+
+### How it differs from the upstream firmware
+
+The comparison is with the upstream release 1.4.12.
+
+**It regulates no room temperature.** The controller takes a position in % for each valve and
+reads the 1-Wire temperatures. The regulator has to run outside it: Home Assistant, ioBroker, FHEM.
+
+Missing here:
+
+| The upstream has | VdMot Revamped |
+|---|---|
+| a PI controller per valve: the modes heating, cooling, manual and park, linked valves, the Control page, the Home Assistant `climate` entity | none, in no version of VdMot Revamped. The import of the 1.4.x settings reports a PI controller that was in use and does not take it over. The upstream ESP firmware with its PI controller is kept in `software_esp32` |
+| the window logic | none |
+| messages by Pushover and e-mail | none |
+| a login of the web UI | none |
+| °F | °C only |
+| a scan for WiFi networks | none, the SSID is typed |
+| WiFi in WPA3-only and OWE networks | not joined since 2.2.16. By its configuration the station joins WPA2 networks, and WPA2/WPA3 mixed ones as WPA2 |
+| the MQTT topics and Home Assistant entities of the PI controller and of the window logic | neither published nor subscribed. The rest of the legacy topic tree is kept ([docs/revamped/MQTT.md](docs/revamped/MQTT.md)) |
+| the HTTP paths of 1.4.x | `/valves`, `/temps`, `/volts` and `/setvalve` are kept. 27 others answer 410 with the path that replaces them; the API lives under `/api` ([docs/revamped/API.md](docs/revamped/API.md)) |
+| RS485, Modbus and CAN in the source, switched off in its build | not part of VdMot Revamped |
+
+Added here:
+
+- A failsafe on the STM, on after the update: 60 minutes without a live regulator take every valve
+  to 50 %, also with a dead ESP. Both numbers are settings.
+- Targets and calibrations survive restarts.
+- A new dashboard with an event log, diagnostics and an export and import of the settings.
+- A trial of every new ESP image with a way back, and a checked STM flash from the dashboard.
+- A wider Home Assistant discovery (369 entities, without `climate`), and commands on MQTT
+  (`cmd/*`).
+- Valve targets in l/min from a measured flow curve per loop, and since 2.2.16 a regulator that
+  corrects a valve by the reading of its rotameter, which a camera publishes on MQTT. Both are off
+  by default and made for one installation: the camera is a separate device that is not in this
+  repository, the motion rules hold for normally closed valve inserts only, and the targets
+  (0 or 0.5 to 2.5 l/min) follow the scale of one rotameter model.
+
+Not tested: the WiFi of 2.2.16 on hardware. The controllers it runs on use Ethernet.
+
+The way from the original 1.4.x leads through the C++ image 2.1.7-revamped
+([docs/rust/INSTALL.md §6](docs/rust/INSTALL.md#6-from-the-original-firmware-14x)). The way back
+leads through it too: from Rust to C++ 2.1.7
+([§3.6](docs/rust/INSTALL.md#36-back-to-c-217)), from there to 1.4.x
+([docs/revamped/INSTALL.md §5](docs/revamped/INSTALL.md#5-rollback-and-downgrade)).
 
 The rest of this page is the description of the upstream project. It holds for the hardware; notes
 mark what differs in VdMot Revamped.
